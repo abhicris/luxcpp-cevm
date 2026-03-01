@@ -1382,8 +1382,12 @@ __global__ void evm_execute_kernel(
                     }
                 }
             }
-            else if (stor_count < MAX_STORAGE_PER_TX)
+            else
             {
+                // Capacity overflow ⇒ Error AFTER gas consumption (matches
+                // CPU interpreter and geth-style semantics: gas paid up to
+                // the failure point, no state change persisted).
+                if (stor_count >= MAX_STORAGE_PER_TX) ERR();
                 storage[stor_count].key = slot;
                 storage[stor_count].value = val;
                 stor_count++;
@@ -1464,8 +1468,12 @@ __global__ void evm_execute_kernel(
                     found = true;
                     break;
                 }
-            if (!found && tc < MAX_STORAGE_PER_TX)
+            // Capacity overflow ⇒ Error after gas consumption (consistent
+            // with SSTORE; silently dropping a charged write would corrupt
+            // consensus).
+            if (!found)
             {
+                if (tc >= MAX_STORAGE_PER_TX) ERR();
                 transient[tc].key = slot;
                 transient[tc].value = val;
                 *trans_count_ptr = tc + 1;
