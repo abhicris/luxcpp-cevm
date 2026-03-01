@@ -349,6 +349,23 @@ const std::vector<ParityVector>& corpus()
         out.push_back({"stor_sload_zero",
             {0x60,0x05, 0x54,
              0x60,0x00, 0x52, 0x60,0x20, 0x60,0x00, 0xf3}, {}, 100'000});
+        // SSTORE table overflow: write to 65 distinct slots — capacity is 64.
+        // The 65th must produce TxStatus::Error on all backends (silent drop
+        // would diverge consensus). Build PUSH1 val, PUSH1 slot, SSTORE × 65.
+        {
+            std::vector<uint8_t> c;
+            c.reserve(65 * 5 + 5);
+            for (int i = 0; i < 65; ++i)
+            {
+                push1(c, 0x01);
+                push1(c, static_cast<uint8_t>(i));
+                c.push_back(0x55);
+            }
+            // If we get here without error, return zeros so the test sees
+            // a Return that diverges from the expected Error.
+            emit_return(c, 0x00, 0x20);
+            out.push_back({"stor_sstore_overflow", std::move(c), {}, 5'000'000});
+        }
 
         // === Control flow ==================================================
         // JUMP to JUMPDEST
