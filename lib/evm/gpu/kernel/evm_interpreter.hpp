@@ -335,8 +335,10 @@ struct EvmInterpreter
         return GasCost::SSTORE_NOOP;  // 100
     }
 
-    /// SSTORE: write value for slot. Appends or updates.
-    GPU_INLINE void sstore(const uint256& slot, const uint256& val)
+    /// SSTORE: write value for slot. Returns true on success, false when the
+    /// per-tx slot table is full (caller MUST treat that as an error rather
+    /// than silently swallowing a gas-charged write).
+    GPU_INLINE bool sstore(const uint256& slot, const uint256& val)
     {
         gpu_u32 count = *storage_count;
         // Check if slot already exists (update in place for latest entry).
@@ -345,16 +347,18 @@ struct EvmInterpreter
             if (eq(storage_keys[i - 1], slot))
             {
                 storage_values[i - 1] = val;
-                return;
+                return true;
             }
         }
-        // Append new entry.
-        if (count < storage_capacity)
-        {
-            storage_keys[count] = slot;
-            storage_values[count] = val;
-            *storage_count = count + 1;
-        }
+        // Append new entry — fail if the per-tx table is full so the caller
+        // can revert with ERR. Silently dropping a charged write would
+        // diverge from the GPU kernels and corrupt parity testing.
+        if (count >= storage_capacity)
+            return false;
+        storage_keys[count] = slot;
+        storage_values[count] = val;
+        *storage_count = count + 1;
+        return true;
     }
 
     // -- Main execution loop --------------------------------------------------
@@ -775,7 +779,11 @@ struct EvmInterpreter
                     gpu_u64 cost = sstore_gas_eip2200(original, current, b);
                     if (!consume_gas(cost))
                         return {ExecStatus::OutOfGas, gas_start, 0, 0};
-                    sstore(a, b);
+                    // Reject when slot table is full — matches GPU kernels.
+                    // Map to InvalidOpcode (host downgrades to TxStatus::Error,
+                    // same as the Metal/CUDA ERR() path).
+                    if (!sstore(a, b))
+                        return {ExecStatus::InvalidOpcode, gas_start - gas, gas, 0};
                 }
                 ++pc;
                 continue;

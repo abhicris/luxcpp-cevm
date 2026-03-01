@@ -419,9 +419,17 @@ BlockResult execute_block(const Config& config,
 #ifdef __APPLE__
         // Real-bytecode path: parallel opcode interpreter on Metal, one
         // thread per tx (or 32 threads/tx via execute_v2 when available).
+        //
+        // The kernel host is cached thread-local so each goroutine/CPU thread
+        // dispatching here gets its own engine instance. The MTLBuffer cache
+        // inside the engine is mutex-protected (see evm_kernel_host.mm), so
+        // this would also be safe to share across threads — but per-thread
+        // gives us lock-free hot-path execution.
         if (state == nullptr && any_tx_has_code(txs))
         {
-            auto engine = kernel::EvmKernelHost::create();
+            static thread_local std::unique_ptr<kernel::EvmKernelHost> engine_tls
+                = kernel::EvmKernelHost::create();
+            auto* engine = engine_tls.get();
             if (engine)
             {
                 auto host_txs = to_host_transactions(txs);
@@ -482,9 +490,12 @@ BlockResult execute_block(const Config& config,
     {
 #ifdef EVM_CUDA
         // Real-bytecode path: parallel opcode interpreter on CUDA.
+        // Engine cached thread-local — see GPU_Metal branch for rationale.
         if (state == nullptr && any_tx_has_code(txs))
         {
-            auto engine = cuda::EvmKernel::create();
+            static thread_local std::unique_ptr<cuda::EvmKernel> engine_tls
+                = cuda::EvmKernel::create();
+            auto* engine = engine_tls.get();
             if (engine)
             {
                 std::vector<cuda::HostTransaction> host_txs;
