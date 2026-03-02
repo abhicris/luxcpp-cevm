@@ -518,8 +518,17 @@ kernel void evm_execute(
     // wire format `gas_refund` is unsigned; a negative final counter (e.g.
     // unbalanced SSTORE history) is surfaced as 0 so we never propagate
     // underflowed garbage to the host.
-    #define REFUND_RAW() (refund_counter < 0 ? 0UL : ulong(refund_counter))
+    //
+    // FIXED (Bug 9): EIP-3529 caps the refund at gas_used / 5 (London+).
+    // Apply the cap at emit time so success paths (Stop/Return) — the only
+    // ones where consensus actually applies refunds — get the correct value.
+    // Failure paths clear the refund unconditionally (see ERR/ERRA/OOG and
+    // REVERT/INVALID below).
+    #define REFUND_CAPPED(gu) (refund_counter < 0 ? 0UL                                  \
+                               : (ulong(refund_counter) > ulong(gu) / 5                  \
+                                  ? ulong(gu) / 5 : ulong(refund_counter)))
     #define EMIT(st, gu, gr, os) do { out.status=(st); out.gas_used=(gu); out.gas_refund=(gr); out.output_size=(os); return; } while(0)
+    #define EMIT_OK(st, gu, os)  EMIT((st), (gu), REFUND_CAPPED(gu), (os))
     #define OOG()  EMIT(3, gas_start, 0UL, 0)
     #define ERR()  EMIT(4, gas_start - gas, 0UL, 0)
     #define ERRA() EMIT(4, gas_start, 0UL, 0)
@@ -530,7 +539,7 @@ kernel void evm_execute(
 
         switch (op)
         {
-        case 0x00: EMIT(0, gas_start - gas, REFUND_RAW(), 0);
+        case 0x00: EMIT_OK(0, gas_start - gas, 0);
 
         case 0x01: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_add(a, stack[sp - 1]); ++pc; continue; }
@@ -1031,7 +1040,7 @@ kernel void evm_execute(
             if (!expand_mem_range(mem, mem_size, gas, off, sz)) OOG();
             uint csz = (sz>MAX_OUTPUT_PER_TX)?MAX_OUTPUT_PER_TX:sz;
             for (uint i=0;i<csz;++i) output[i]=mem[off+i];
-            EMIT(1, gas_start-gas, REFUND_RAW(), csz);
+            EMIT_OK(1, gas_start-gas, csz);
         }
         case 0xfd: {
             if (sp < 2) ERR();
@@ -1075,10 +1084,11 @@ kernel void evm_execute(
         ERRA();
     }
 
-    EMIT(0, gas_start - gas, REFUND_RAW(), 0);
+    EMIT_OK(0, gas_start - gas, 0);
 
     #undef EMIT
-    #undef REFUND_RAW
+    #undef EMIT_OK
+    #undef REFUND_CAPPED
     #undef OOG
     #undef ERR
     #undef ERRA
