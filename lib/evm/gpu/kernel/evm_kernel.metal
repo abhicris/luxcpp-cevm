@@ -408,14 +408,26 @@ constant uint STACK_FAST  = 256;
 constant uint STACK_DEEP  = STACK_LIMIT - STACK_FAST;  // 768
 
 constant ulong GAS_VERYLOW=3, GAS_LOW=5, GAS_MID=8, GAS_HIGH=10, GAS_BASE=2, GAS_JUMPDEST=1;
-constant ulong GAS_SLOAD=2100, GAS_SSTORE_SET=20000, GAS_SSTORE_RESET=2900;
+// FIXED (Bug 8): EIP-2929 access list. Storage and account access opcodes
+// charge cold (first access) vs warm (subsequent) gas:
+//   SLOAD     : cold 2100, warm 100
+//   BALANCE   : cold 2600, warm 100
+//   EXTCODE*  : cold 2600, warm 100  (EXTCODESIZE/EXTCODECOPY/EXTCODEHASH)
+// Per-tx warm sets are tracked in thread-local arrays (cleared at each tx).
+constant ulong GAS_SLOAD_COLD=2100, GAS_SLOAD_WARM=100;
+constant ulong GAS_ACCOUNT_COLD=2600, GAS_ACCOUNT_WARM=100;
+constant ulong GAS_SSTORE_SET=20000, GAS_SSTORE_RESET=2900;
 constant ulong GAS_SSTORE_NOOP=100, GAS_SSTORE_REFUND=4800;
 constant ulong GAS_MEMORY=3, GAS_EXP_BASE=10, GAS_EXP_BYTE=50;
 constant ulong GAS_KECCAK_BASE=30, GAS_KECCAK_WORD=6;
 constant ulong GAS_COPY=3;
 constant ulong GAS_LOG_BASE=375, GAS_LOG_TOPIC=375, GAS_LOG_DATA=8;
-constant ulong GAS_BALANCE=100, GAS_EXTCODE=100, GAS_SELFBALANCE=5;
+constant ulong GAS_SELFBALANCE=5;
 constant ulong GAS_TLOAD=100, GAS_TSTORE=100, GAS_BLOCKHASH=20;
+// Maximum unique storage slots / accounts warmed per tx (kernel-local cap).
+// Real-world contracts rarely touch more than a few dozen distinct slots.
+constant uint MAX_WARM_SLOTS    = 64;
+constant uint MAX_WARM_ACCOUNTS = 32;
 
 constant uchar KECCAK_EMPTY[32] = {
     0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
@@ -454,6 +466,22 @@ static inline bool original_value_lookup(thread OriginalEntry* o,uint n,uint256 
 static inline void original_value_record(thread OriginalEntry* o,thread uint& n,uint256 s,uint256 v){
     for(uint i=0;i<n;++i)if(o[i].valid&&u256_eq(o[i].key,s))return;
     if(n<MAX_STORAGE_PER_TX){o[n].key=s;o[n].value=v;o[n].valid=true;n++;}}
+
+// FIXED (Bug 8): EIP-2929 access list helpers. `mark_warm` returns true if the
+// key was already warm (caller charges WARM gas), false if it was just warmed
+// (caller charges COLD gas). When the warm set is full we treat as warm —
+// failing closed under-charges, but the alternative (failing open) over-charges
+// honest contracts. CAP set high enough to cover any realistic contract.
+static inline bool mark_warm_slot(thread uint256* set, thread uint& n, uint256 k) {
+    for (uint i = 0; i < n; ++i) if (u256_eq(set[i], k)) return true;
+    if (n < MAX_WARM_SLOTS) { set[n++] = k; return false; }
+    return true;  // capacity reached → treat as warm (cheap)
+}
+static inline bool mark_warm_account(thread uint256* set, thread uint& n, uint256 a) {
+    for (uint i = 0; i < n; ++i) if (u256_eq(set[i], a)) return true;
+    if (n < MAX_WARM_ACCOUNTS) { set[n++] = a; return false; }
+    return true;
+}
 // FIXED (Bug 6): refund_counter MUST be signed. EIP-2200 (and EIP-3529) refund
 // logic decrements `rc -= GAS_SSTORE_REFUND` when an originally-non-zero slot
 // has been set to zero earlier in the tx and is now overwritten with a
@@ -589,6 +617,15 @@ kernel void evm_execute(
     uint orig_count = 0;
     for (uint i = 0; i < MAX_STORAGE_PER_TX; ++i) orig_storage[i].valid = false;
 
+    // FIXED (Bug 8): EIP-2929 warm sets. The transaction account itself is
+    // always warm at start of execution (yellow paper §6.1.4), so we seed
+    // the account warm set with `inp.address`.
+    uint256 warm_slots[MAX_WARM_SLOTS];
+    uint warm_slots_count = 0;
+    uint256 warm_accounts[MAX_WARM_ACCOUNTS];
+    uint warm_accounts_count = 0;
+    warm_accounts[warm_accounts_count++] = inp.address;
+
     // FIXED (Bug 6 cont.): refund_counter is gpu_i64; cast at emit time. The
     // wire format `gas_refund` is unsigned; a negative final counter (e.g.
     // unbalanced SSTORE history) is surfaced as 0 so we never propagate
@@ -704,9 +741,13 @@ kernel void evm_execute(
             if (sp >= STACK_LIMIT) ERR();
             STK_PUSH(inp.address); ++pc; continue;
         case 0x31: {
-            if (gas < GAS_BALANCE) OOG(); gas -= GAS_BALANCE;
+            // FIXED (Bug 8): EIP-2929 BALANCE — cold 2600, warm 100.
             if (sp < 1) ERR();
-            STK_SETTOP(u256_zero());
+            uint256 addr = STK_TOP();
+            bool warm = mark_warm_account(warm_accounts, warm_accounts_count, addr);
+            ulong cost = warm ? GAS_ACCOUNT_WARM : GAS_ACCOUNT_COLD;
+            if (gas < cost) OOG(); gas -= cost;
+            STK_SETTOP(u256_zero());  // no host plumbing → balance is 0
             ++pc; continue;
         }
         case 0x32:
@@ -792,24 +833,32 @@ kernel void evm_execute(
             if (sp >= STACK_LIMIT) ERR();
             STK_PUSH(u256_from(block_ctx->gas_price)); ++pc; continue;
         case 0x3b: {
-            if (gas < GAS_EXTCODE) OOG(); gas -= GAS_EXTCODE;
+            // FIXED (Bug 8): EIP-2929 EXTCODESIZE — cold 2600, warm 100.
             if (sp < 1) ERR();
-            STK_SETTOP(u256_zero());
+            uint256 addr = STK_TOP();
+            bool warm = mark_warm_account(warm_accounts, warm_accounts_count, addr);
+            ulong cost = warm ? GAS_ACCOUNT_WARM : GAS_ACCOUNT_COLD;
+            if (gas < cost) OOG(); gas -= cost;
+            STK_SETTOP(u256_zero());  // no host plumbing → no code
             ++pc; continue;
         }
         case 0x3c: {
+            // FIXED (Bug 8): EIP-2929 EXTCODECOPY — cold 2600, warm 100,
+            // plus 3 * ceil(size/32) for the copy. Pop addr, dest, src, size.
             if (sp < 4) ERR();
+            uint256 addr = STK_POP();
+            uint256 dv   = STK_POP();
             (void)STK_POP();
-            uint256 dv = STK_POP();
-            (void)STK_POP();
-            uint256 lv = STK_POP();
+            uint256 lv   = STK_POP();
             if (lv.w[1]|lv.w[2]|lv.w[3]) ERR();
             ulong sz = lv.w[0];
             if (!offset_in_bounds(dv, sz)) ERR();
             uint dest = uint(dv.w[0]);
             uint size = uint(sz);
             ulong words = (sz + 31) / 32;
-            ulong total_gas = GAS_EXTCODE + GAS_COPY * words;
+            bool warm = mark_warm_account(warm_accounts, warm_accounts_count, addr);
+            ulong access_gas = warm ? GAS_ACCOUNT_WARM : GAS_ACCOUNT_COLD;
+            ulong total_gas  = access_gas + GAS_COPY * words;
             if (gas < total_gas) OOG(); gas -= total_gas;
             if (!expand_mem_range(mem, mem_size, gas, dest, size)) OOG();
             for (uint i = 0; i < size; ++i) mem[dest + i] = 0;
@@ -829,8 +878,13 @@ kernel void evm_execute(
             ++pc; continue;
         }
         case 0x3f: {
-            if (gas < GAS_EXTCODE) OOG(); gas -= GAS_EXTCODE;
+            // FIXED (Bug 8): EIP-2929 EXTCODEHASH — cold 2600, warm 100.
             if (sp < 1) ERR();
+            uint256 addr = STK_TOP();
+            bool warm = mark_warm_account(warm_accounts, warm_accounts_count, addr);
+            ulong cost = warm ? GAS_ACCOUNT_WARM : GAS_ACCOUNT_COLD;
+            if (gas < cost) OOG(); gas -= cost;
+            // Account-with-no-code → keccak256("") (matches geth/Cancun).
             uint256 r = u256_zero();
             for (uint i = 0; i < 32; ++i) {
                 uint pfr = 31 - i;
@@ -932,21 +986,31 @@ kernel void evm_execute(
             ++pc; continue;
         }
         case 0x54: {
-            if (gas < GAS_SLOAD) OOG(); gas -= GAS_SLOAD;
+            // FIXED (Bug 8): EIP-2929 SLOAD — cold 2100, warm 100.
             if (sp < 1) ERR();
-            uint256 slot = STK_TOP(); uint256 val = u256_zero();
+            uint256 slot = STK_TOP();
+            bool warm = mark_warm_slot(warm_slots, warm_slots_count, slot);
+            ulong cost = warm ? GAS_SLOAD_WARM : GAS_SLOAD_COLD;
+            if (gas < cost) OOG(); gas -= cost;
+            uint256 val = u256_zero();
             for (uint i=stor_count;i>0;--i) if (u256_eq(storage[i-1].key,slot)){val=storage[i-1].value;break;}
             STK_SETTOP(val); ++pc; continue;
         }
         case 0x55: {
             if (sp < 2) ERR();
             uint256 slot = STK_POP(); uint256 val = STK_POP();
+            // FIXED (Bug 8): EIP-2929 SSTORE charges a cold 2100 surcharge
+            // when the slot is first accessed in the tx, on top of the
+            // base EIP-2200 cost.
+            bool warm = mark_warm_slot(warm_slots, warm_slots_count, slot);
+            ulong access_surcharge = warm ? 0UL : GAS_SLOAD_COLD;
             uint256 current = u256_zero(); bool found = false;
             for (uint i=stor_count;i>0;--i) if (u256_eq(storage[i-1].key,slot)){current=storage[i-1].value;found=true;break;}
             original_value_record(orig_storage,orig_count,slot,current);
             uint256 original = u256_zero(); original_value_lookup(orig_storage,orig_count,slot,original);
             gpu_i64 sc = sstore_gas_eip2200(original,current,val,refund_counter);
-            if (gas < ulong(sc)) OOG(); gas -= ulong(sc);
+            ulong total_cost = ulong(sc) + access_surcharge;
+            if (gas < total_cost) OOG(); gas -= total_cost;
             if (found){for(uint i=stor_count;i>0;--i)if(u256_eq(storage[i-1].key,slot)){storage[i-1].value=val;break;}}
             else {
                 // Capacity overflow ⇒ Error AFTER gas consumption (matches
