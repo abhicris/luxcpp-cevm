@@ -385,7 +385,23 @@ constant uint MAX_MEMORY_PER_TX  = 65536;
 constant uint MAX_OUTPUT_PER_TX  = 1024;
 constant uint MAX_STORAGE_PER_TX = 64;
 constant uint MAX_LOGS_PER_TX    = 16;
-constant uint STACK_LIMIT        = 1024;
+
+// FIXED (Bug 1): EVM spec mandates 1024 stack entries (yellow paper §9.4.2).
+// The previous `stack[32]` was a consensus bug — any contract pushing 33+
+// values would error where mainnet would not. Metal thread-private memory
+// cannot fit 32 KiB per thread (1024 × 32 B), so the stack is hybrid:
+//   - First STACK_FAST entries live in thread-private memory (registers /
+//     spill — hot path covers virtually every real contract; >32 is rare,
+//     >256 essentially unheard of).
+//   - The remaining (STACK_LIMIT - STACK_FAST) entries spill into a
+//     device-memory `stack_overflow_pool` slot (cold path).
+// Memory budget per tx:
+//   thread-private: STACK_FAST × 32 B  =  8 KiB  (256 entries)
+//   device pool   :   STACK_DEEP × 32 B = 24 KiB (768 entries)
+//   total         :                    = 32 KiB per tx
+constant uint STACK_LIMIT = 1024;
+constant uint STACK_FAST  = 256;
+constant uint STACK_DEEP  = STACK_LIMIT - STACK_FAST;  // 768
 
 constant ulong GAS_VERYLOW=3, GAS_LOW=5, GAS_MID=8, GAS_HIGH=10, GAS_BASE=2, GAS_JUMPDEST=1;
 constant ulong GAS_SLOAD=2100, GAS_SSTORE_SET=20000, GAS_SSTORE_RESET=2900;
@@ -470,19 +486,20 @@ static inline bool expand_mem_range(device uchar* mem, thread uint& mem_size,
 }
 
 kernel void evm_execute(
-    device const TxInput*       inputs           [[buffer(0)]],
-    device const uchar*         blob             [[buffer(1)]],
-    device TxOutput*            outputs          [[buffer(2)]],
-    device uchar*               out_data         [[buffer(3)]],
-    device uchar*               mem_pool         [[buffer(4)]],
-    device StorageEntry*        storage_pool     [[buffer(5)]],
-    device uint*                storage_counts   [[buffer(6)]],
-    device const uint*          params           [[buffer(7)]],
-    device StorageEntry*        transient_pool   [[buffer(8)]],
-    device uint*                transient_counts [[buffer(9)]],
-    device LogEntry*            log_pool         [[buffer(10)]],
-    device uint*                log_counts       [[buffer(11)]],
-    device const BlockContext*  block_ctx        [[buffer(12)]],
+    device const TxInput*       inputs              [[buffer(0)]],
+    device const uchar*         blob                [[buffer(1)]],
+    device TxOutput*            outputs             [[buffer(2)]],
+    device uchar*               out_data            [[buffer(3)]],
+    device uchar*               mem_pool            [[buffer(4)]],
+    device StorageEntry*        storage_pool        [[buffer(5)]],
+    device uint*                storage_counts      [[buffer(6)]],
+    device const uint*          params              [[buffer(7)]],
+    device StorageEntry*        transient_pool      [[buffer(8)]],
+    device uint*                transient_counts    [[buffer(9)]],
+    device LogEntry*            log_pool            [[buffer(10)]],
+    device uint*                log_counts          [[buffer(11)]],
+    device const BlockContext*  block_ctx           [[buffer(12)]],
+    device uint256*             stack_overflow_pool [[buffer(13)]],
     uint tid                                     [[thread_position_in_grid]],
     uint tgid                                    [[threadgroup_position_in_grid]])
 {
@@ -499,6 +516,8 @@ kernel void evm_execute(
     device uint& trans_count = transient_counts[tid];
     device LogEntry* logs = log_pool + ulong(tid) * MAX_LOGS_PER_TX;
     device uint& log_count = log_counts[tid];
+    // Per-tx overflow region for stack entries STACK_FAST..STACK_LIMIT-1.
+    device uint256* stack_deep = stack_overflow_pool + ulong(tid) * STACK_DEEP;
 
     device const uchar* code_dev = blob + inp.code_offset;
     uint code_size = inp.code_size;
@@ -511,13 +530,32 @@ kernel void evm_execute(
 
     #define CODE_BYTE(idx) ((idx) < cached_size ? code_cache[(idx)] : code_dev[(idx)])
 
-    uint256 stack[32];
+    // FIXED (Bug 1): hybrid 1024-entry stack. Hot path lives in thread-private
+    // memory (fast); deep entries spill to stack_deep (device pool, slow).
+    uint256 stack[STACK_FAST];
     uint sp = 0;
     ulong gas = inp.gas_limit;
     gpu_i64 refund_counter = 0;  // FIXED (Bug 6): signed to detect underflow
     uint pc = 0;
     uint mem_size = 0;
     ulong gas_start = gas;
+
+    // Stack accessors. `idx` is a 0-based position from the bottom (idx=sp-1
+    // is the top). Below STACK_FAST: thread-private. At/above: device pool.
+    // The hot path (most contracts) stays entirely in registers.
+    #define STK_GET(idx) ((idx) < STACK_FAST ? stack[(idx)] \
+                                             : stack_deep[(idx) - STACK_FAST])
+    #define STK_SET(idx, v) do { \
+        if ((idx) < STACK_FAST) stack[(idx)] = (v); \
+        else stack_deep[(idx) - STACK_FAST] = (v); \
+    } while (0)
+    // Convenience: top-of-stack get/set (sp must be > 0).
+    #define STK_TOP()       STK_GET(sp - 1)
+    #define STK_SETTOP(v)   STK_SET(sp - 1, (v))
+    // Pop-and-return; caller must ensure sp > 0.
+    #define STK_POP()       STK_GET(--sp)
+    // Push; caller must ensure sp < STACK_LIMIT.
+    #define STK_PUSH(v)     do { STK_SET(sp, (v)); ++sp; } while (0)
 
     OriginalEntry orig_storage[MAX_STORAGE_PER_TX];
     uint orig_count = 0;
@@ -551,68 +589,68 @@ kernel void evm_execute(
         case 0x00: EMIT_OK(0, gas_start - gas, 0);
 
         case 0x01: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_add(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_add(a, STK_TOP())); ++pc; continue; }
         case 0x02: { if (gas < GAS_LOW) OOG(); gas -= GAS_LOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_mul(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_mul(a, STK_TOP())); ++pc; continue; }
         case 0x03: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_sub(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_sub(a, STK_TOP())); ++pc; continue; }
         case 0x04: { if (gas < GAS_LOW) OOG(); gas -= GAS_LOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_div(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_div(a, STK_TOP())); ++pc; continue; }
         case 0x05: { if (gas < GAS_LOW) OOG(); gas -= GAS_LOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_sdiv(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_sdiv(a, STK_TOP())); ++pc; continue; }
         case 0x06: { if (gas < GAS_LOW) OOG(); gas -= GAS_LOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_mod(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_mod(a, STK_TOP())); ++pc; continue; }
         case 0x07: { if (gas < GAS_LOW) OOG(); gas -= GAS_LOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_smod(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_smod(a, STK_TOP())); ++pc; continue; }
         case 0x08: { if (gas < GAS_MID) OOG(); gas -= GAS_MID;
-            if (sp < 3) ERR(); uint256 a = stack[--sp]; uint256 b = stack[--sp]; stack[sp - 1] = u256_addmod(a, b, stack[sp - 1]); ++pc; continue; }
+            if (sp < 3) ERR(); uint256 a = STK_POP(); uint256 b = STK_POP(); STK_SETTOP(u256_addmod(a, b, STK_TOP())); ++pc; continue; }
         case 0x09: { if (gas < GAS_MID) OOG(); gas -= GAS_MID;
-            if (sp < 3) ERR(); uint256 a = stack[--sp]; uint256 b = stack[--sp]; stack[sp - 1] = u256_mulmod(a, b, stack[sp - 1]); ++pc; continue; }
+            if (sp < 3) ERR(); uint256 a = STK_POP(); uint256 b = STK_POP(); STK_SETTOP(u256_mulmod(a, b, STK_TOP())); ++pc; continue; }
         case 0x0a: { if (gas < GAS_EXP_BASE) OOG(); gas -= GAS_EXP_BASE;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; uint256 b = stack[sp - 1];
+            if (sp < 2) ERR(); uint256 a = STK_POP(); uint256 b = STK_TOP();
             ulong eg = GAS_EXP_BYTE * ulong(u256_byte_length(b));
             if (gas < eg) OOG(); gas -= eg;
-            stack[sp - 1] = u256_exp(a, b); ++pc; continue; }
+            STK_SETTOP(u256_exp(a, b)); ++pc; continue; }
         case 0x0b: { if (gas < GAS_LOW) OOG(); gas -= GAS_LOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_signextend(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_signextend(a, STK_TOP())); ++pc; continue; }
 
         case 0x10: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_lt(a, stack[sp - 1]) ? u256_one() : u256_zero(); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_lt(a, STK_TOP()) ? u256_one() : u256_zero()); ++pc; continue; }
         case 0x11: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_gt(a, stack[sp - 1]) ? u256_one() : u256_zero(); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_gt(a, STK_TOP()) ? u256_one() : u256_zero()); ++pc; continue; }
         case 0x12: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_slt(a, stack[sp - 1]) ? u256_one() : u256_zero(); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_slt(a, STK_TOP()) ? u256_one() : u256_zero()); ++pc; continue; }
         case 0x13: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_sgt(a, stack[sp - 1]) ? u256_one() : u256_zero(); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_sgt(a, STK_TOP()) ? u256_one() : u256_zero()); ++pc; continue; }
         case 0x14: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_eq(a, stack[sp - 1]) ? u256_one() : u256_zero(); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_eq(a, STK_TOP()) ? u256_one() : u256_zero()); ++pc; continue; }
         case 0x15: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 1) ERR(); stack[sp - 1] = u256_iszero(stack[sp - 1]) ? u256_one() : u256_zero(); ++pc; continue; }
+            if (sp < 1) ERR(); STK_SETTOP(u256_iszero(STK_TOP()) ? u256_one() : u256_zero()); ++pc; continue; }
         case 0x16: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_bitwise_and(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_bitwise_and(a, STK_TOP())); ++pc; continue; }
         case 0x17: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_bitwise_or(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_bitwise_or(a, STK_TOP())); ++pc; continue; }
         case 0x18: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_bitwise_xor(a, stack[sp - 1]); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 a = STK_POP(); STK_SETTOP(u256_bitwise_xor(a, STK_TOP())); ++pc; continue; }
         case 0x19: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 1) ERR(); stack[sp - 1] = u256_bitwise_not(stack[sp - 1]); ++pc; continue; }
+            if (sp < 1) ERR(); STK_SETTOP(u256_bitwise_not(STK_TOP())); ++pc; continue; }
         case 0x1a: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 i = stack[--sp]; stack[sp - 1] = u256_byte_at(stack[sp - 1], i); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 i = STK_POP(); STK_SETTOP(u256_byte_at(STK_TOP(), i)); ++pc; continue; }
         case 0x1b: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 s = stack[--sp]; uint256 v = stack[sp - 1];
-            stack[sp - 1] = (s.w[1]|s.w[2]|s.w[3]||s.w[0]>=256) ? u256_zero() : u256_shl(s.w[0], v); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 s = STK_POP(); uint256 v = STK_TOP();
+            STK_SETTOP((s.w[1]|s.w[2]|s.w[3]||s.w[0]>=256) ? u256_zero() : u256_shl(s.w[0], v)); ++pc; continue; }
         case 0x1c: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 s = stack[--sp]; uint256 v = stack[sp - 1];
-            stack[sp - 1] = (s.w[1]|s.w[2]|s.w[3]||s.w[0]>=256) ? u256_zero() : u256_shr(s.w[0], v); ++pc; continue; }
+            if (sp < 2) ERR(); uint256 s = STK_POP(); uint256 v = STK_TOP();
+            STK_SETTOP((s.w[1]|s.w[2]|s.w[3]||s.w[0]>=256) ? u256_zero() : u256_shr(s.w[0], v)); ++pc; continue; }
         case 0x1d: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp < 2) ERR(); uint256 s = stack[--sp]; uint256 v = stack[sp - 1];
+            if (sp < 2) ERR(); uint256 s = STK_POP(); uint256 v = STK_TOP();
             bool neg = (v.w[3]>>63)!=0;
-            stack[sp - 1] = (s.w[1]|s.w[2]|s.w[3]||s.w[0]>=256) ? (neg?u256_max():u256_zero()) : u256_sar(s.w[0],v); ++pc; continue; }
+            STK_SETTOP((s.w[1]|s.w[2]|s.w[3]||s.w[0]>=256) ? (neg?u256_max():u256_zero()) : u256_sar(s.w[0],v)); ++pc; continue; }
 
         case 0x20: { // KECCAK256
             if (gas < GAS_KECCAK_BASE) OOG(); gas -= GAS_KECCAK_BASE;
             if (sp < 2) ERR();
-            uint256 ov = stack[--sp]; uint256 sv = stack[--sp];
+            uint256 ov = STK_POP(); uint256 sv = STK_POP();
             if (sv.w[1]|sv.w[2]|sv.w[3]) ERR();
             ulong size = sv.w[0];
             if (!offset_in_bounds(ov, size)) ERR();
@@ -629,50 +667,50 @@ kernel void evm_execute(
                 uint pfr = 31 - i;
                 r.w[pfr / 8] |= gpu_u64(digest[i]) << ((pfr % 8) * 8);
             }
-            stack[sp++] = r;
+            STK_PUSH(r);
             ++pc; continue;
         }
 
         case 0x30:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = inp.address; ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(inp.address); ++pc; continue;
         case 0x31: {
             if (gas < GAS_BALANCE) OOG(); gas -= GAS_BALANCE;
             if (sp < 1) ERR();
-            stack[sp - 1] = u256_zero();
+            STK_SETTOP(u256_zero());
             ++pc; continue;
         }
         case 0x32:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = block_ctx->origin; ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(block_ctx->origin); ++pc; continue;
         case 0x33:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = inp.caller; ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(inp.caller); ++pc; continue;
         case 0x34:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = inp.value; ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(inp.value); ++pc; continue;
         case 0x35: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 1) ERR();
-            uint256 ov = stack[sp - 1]; uint256 result = u256_zero();
+            uint256 ov = STK_TOP(); uint256 result = u256_zero();
             if (!ov.w[1]&&!ov.w[2]&&!ov.w[3]&&ov.w[0]<calldata_size) {
                 uint off = uint(ov.w[0]);
                 for (uint i=0;i<32;++i){uint src=off+i;uchar bv=(src<calldata_size)?calldata[src]:0;uint pfr=31-i;result.w[pfr/8]|=gpu_u64(bv)<<((pfr%8)*8);}
             }
-            stack[sp - 1] = result; ++pc; continue;
+            STK_SETTOP(result); ++pc; continue;
         }
         case 0x36:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(gpu_u64(calldata_size)); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(gpu_u64(calldata_size))); ++pc; continue;
         case 0x37: { // CALLDATACOPY
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 3) ERR();
-            uint256 dv = stack[--sp]; uint256 sv = stack[--sp]; uint256 lv = stack[--sp];
+            uint256 dv = STK_POP(); uint256 sv = STK_POP(); uint256 lv = STK_POP();
             if (lv.w[1]|lv.w[2]|lv.w[3]) ERR();
             ulong sz = lv.w[0];
             if (!offset_in_bounds(dv, sz)) ERR();
@@ -696,12 +734,12 @@ kernel void evm_execute(
         }
         case 0x38:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(gpu_u64(code_size)); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(gpu_u64(code_size))); ++pc; continue;
         case 0x39: { // CODECOPY
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 3) ERR();
-            uint256 dv = stack[--sp]; uint256 sv = stack[--sp]; uint256 lv = stack[--sp];
+            uint256 dv = STK_POP(); uint256 sv = STK_POP(); uint256 lv = STK_POP();
             if (lv.w[1]|lv.w[2]|lv.w[3]) ERR();
             ulong sz = lv.w[0];
             if (!offset_in_bounds(dv, sz)) ERR();
@@ -723,20 +761,20 @@ kernel void evm_execute(
         }
         case 0x3a:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->gas_price); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->gas_price)); ++pc; continue;
         case 0x3b: {
             if (gas < GAS_EXTCODE) OOG(); gas -= GAS_EXTCODE;
             if (sp < 1) ERR();
-            stack[sp - 1] = u256_zero();
+            STK_SETTOP(u256_zero());
             ++pc; continue;
         }
         case 0x3c: {
             if (sp < 4) ERR();
-            (void)stack[--sp];
-            uint256 dv = stack[--sp];
-            (void)stack[--sp];
-            uint256 lv = stack[--sp];
+            (void)STK_POP();
+            uint256 dv = STK_POP();
+            (void)STK_POP();
+            uint256 lv = STK_POP();
             if (lv.w[1]|lv.w[2]|lv.w[3]) ERR();
             ulong sz = lv.w[0];
             if (!offset_in_bounds(dv, sz)) ERR();
@@ -751,14 +789,14 @@ kernel void evm_execute(
         }
         case 0x3d:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_zero();
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_zero());
             ++pc; continue;
         case 0x3e: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 3) ERR();
-            (void)stack[--sp]; (void)stack[--sp];
-            uint256 lv = stack[--sp];
+            (void)STK_POP(); (void)STK_POP();
+            uint256 lv = STK_POP();
             if (lv.w[1]|lv.w[2]|lv.w[3] || lv.w[0] != 0) ERRA();
             ++pc; continue;
         }
@@ -770,51 +808,51 @@ kernel void evm_execute(
                 uint pfr = 31 - i;
                 r.w[pfr / 8] |= gpu_u64(KECCAK_EMPTY[i]) << ((pfr % 8) * 8);
             }
-            stack[sp - 1] = r;
+            STK_SETTOP(r);
             ++pc; continue;
         }
         case 0x40: {
             if (gas < GAS_BLOCKHASH) OOG(); gas -= GAS_BLOCKHASH;
             if (sp < 1) ERR();
-            stack[sp - 1] = u256_zero();
+            STK_SETTOP(u256_zero());
             ++pc; continue;
         }
         case 0x41:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = block_ctx->coinbase; ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(block_ctx->coinbase); ++pc; continue;
         case 0x42:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->timestamp); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->timestamp)); ++pc; continue;
         case 0x43:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->number); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->number)); ++pc; continue;
         case 0x44:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = block_ctx->prevrandao; ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(block_ctx->prevrandao); ++pc; continue;
         case 0x45:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->gas_limit); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->gas_limit)); ++pc; continue;
         case 0x46:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->chain_id); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->chain_id)); ++pc; continue;
         case 0x47:
             if (gas < GAS_SELFBALANCE) OOG(); gas -= GAS_SELFBALANCE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_zero(); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_zero()); ++pc; continue;
         case 0x48:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->base_fee); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->base_fee)); ++pc; continue;
         case 0x49: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 1) ERR();
-            uint256 iv = stack[sp - 1]; uint256 r = u256_zero();
+            uint256 iv = STK_TOP(); uint256 r = u256_zero();
             if (!iv.w[1]&&!iv.w[2]&&!iv.w[3]&&iv.w[0]<block_ctx->num_blob_hashes) {
                 uint idx = uint(iv.w[0]);
                 for (uint i = 0; i < 32; ++i) {
@@ -822,13 +860,13 @@ kernel void evm_execute(
                     r.w[pfr / 8] |= gpu_u64(block_ctx->blob_hashes[idx][i]) << ((pfr % 8) * 8);
                 }
             }
-            stack[sp - 1] = r;
+            STK_SETTOP(r);
             ++pc; continue;
         }
         case 0x4a:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(block_ctx->blob_base_fee); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(block_ctx->blob_base_fee)); ++pc; continue;
 
         case 0x50:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
@@ -837,18 +875,18 @@ kernel void evm_execute(
         case 0x51: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 1) ERR();
-            uint256 ov = stack[sp - 1];
+            uint256 ov = STK_TOP();
             if (!offset_in_bounds(ov, 32)) ERR();
             uint off = uint(ov.w[0]);
             if (!expand_mem_range(mem, mem_size, gas, off, 32)) OOG();
             uint256 r = u256_zero();
             for (int lmb=3;lmb>=0;--lmb){gpu_u64 v=0;int st=(3-lmb)*8;for(int bi=0;bi<8;++bi)v=(v<<8)|gpu_u64(mem[off+st+bi]);r.w[lmb]=v;}
-            stack[sp - 1] = r; ++pc; continue;
+            STK_SETTOP(r); ++pc; continue;
         }
         case 0x52: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 2) ERR();
-            uint256 ov = stack[--sp]; uint256 val = stack[--sp];
+            uint256 ov = STK_POP(); uint256 val = STK_POP();
             if (!offset_in_bounds(ov, 32)) ERR();
             uint off = uint(ov.w[0]);
             if (!expand_mem_range(mem, mem_size, gas, off, 32)) OOG();
@@ -858,7 +896,7 @@ kernel void evm_execute(
         case 0x53: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 2) ERR();
-            uint256 ov = stack[--sp]; uint256 val = stack[--sp];
+            uint256 ov = STK_POP(); uint256 val = STK_POP();
             if (!offset_in_bounds(ov, 1)) ERR();
             uint off = uint(ov.w[0]);
             if (!expand_mem_range(mem, mem_size, gas, off, 1)) OOG();
@@ -868,13 +906,13 @@ kernel void evm_execute(
         case 0x54: {
             if (gas < GAS_SLOAD) OOG(); gas -= GAS_SLOAD;
             if (sp < 1) ERR();
-            uint256 slot = stack[sp - 1]; uint256 val = u256_zero();
+            uint256 slot = STK_TOP(); uint256 val = u256_zero();
             for (uint i=stor_count;i>0;--i) if (u256_eq(storage[i-1].key,slot)){val=storage[i-1].value;break;}
-            stack[sp - 1] = val; ++pc; continue;
+            STK_SETTOP(val); ++pc; continue;
         }
         case 0x55: {
             if (sp < 2) ERR();
-            uint256 slot = stack[--sp]; uint256 val = stack[--sp];
+            uint256 slot = STK_POP(); uint256 val = STK_POP();
             uint256 current = u256_zero(); bool found = false;
             for (uint i=stor_count;i>0;--i) if (u256_eq(storage[i-1].key,slot)){current=storage[i-1].value;found=true;break;}
             original_value_record(orig_storage,orig_count,slot,current);
@@ -894,7 +932,7 @@ kernel void evm_execute(
         case 0x56: {
             if (gas < GAS_MID) OOG(); gas -= GAS_MID;
             if (sp < 1) ERR();
-            uint256 dv = stack[--sp];
+            uint256 dv = STK_POP();
             if (dv.w[1]|dv.w[2]|dv.w[3]||dv.w[0]>=code_size) ERR();
             uint dest = uint(dv.w[0]);
             if (!is_valid_jumpdest(code_dev,code_size,dest)) ERR();
@@ -903,7 +941,7 @@ kernel void evm_execute(
         case 0x57: {
             if (gas < GAS_HIGH) OOG(); gas -= GAS_HIGH;
             if (sp < 2) ERR();
-            uint256 dv = stack[--sp]; uint256 cond = stack[--sp];
+            uint256 dv = STK_POP(); uint256 cond = STK_POP();
             if (!u256_iszero(cond)) {
                 if (dv.w[1]|dv.w[2]|dv.w[3]||dv.w[0]>=code_size) ERR();
                 uint dest = uint(dv.w[0]);
@@ -915,32 +953,32 @@ kernel void evm_execute(
 
         case 0x58:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(gpu_u64(pc)); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(gpu_u64(pc))); ++pc; continue;
         case 0x59:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(gpu_u64(mem_size)); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(gpu_u64(mem_size))); ++pc; continue;
         case 0x5a:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_from(gas); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_from(gas)); ++pc; continue;
         case 0x5b:
             if (gas < GAS_JUMPDEST) OOG(); gas -= GAS_JUMPDEST;
             ++pc; continue;
         case 0x5c: {
             if (gas < GAS_TLOAD) OOG(); gas -= GAS_TLOAD;
             if (sp < 1) ERR();
-            uint256 slot = stack[sp - 1]; uint256 v = u256_zero();
+            uint256 slot = STK_TOP(); uint256 v = u256_zero();
             for (uint i = trans_count; i > 0; --i)
                 if (u256_eq(transient[i-1].key, slot)) { v = transient[i-1].value; break; }
-            stack[sp - 1] = v;
+            STK_SETTOP(v);
             ++pc; continue;
         }
         case 0x5d: {
             if (gas < GAS_TSTORE) OOG(); gas -= GAS_TSTORE;
             if (sp < 2) ERR();
-            uint256 slot = stack[--sp]; uint256 val = stack[--sp];
+            uint256 slot = STK_POP(); uint256 val = STK_POP();
             bool found = false;
             for (uint i = trans_count; i > 0; --i)
                 if (u256_eq(transient[i-1].key, slot)) { transient[i-1].value = val; found = true; break; }
@@ -956,7 +994,7 @@ kernel void evm_execute(
         case 0x5e: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 3) ERR();
-            uint256 dv = stack[--sp]; uint256 sv = stack[--sp]; uint256 lv = stack[--sp];
+            uint256 dv = STK_POP(); uint256 sv = STK_POP(); uint256 lv = STK_POP();
             if (lv.w[1]|lv.w[2]|lv.w[3]) ERR();
             ulong sz = lv.w[0];
             if (!offset_in_bounds(dv, sz)) ERR();
@@ -980,22 +1018,22 @@ kernel void evm_execute(
         }
         case 0x5f:
             if (gas < GAS_BASE) OOG(); gas -= GAS_BASE;
-            if (sp >= 32) ERR();
-            stack[sp++] = u256_zero(); ++pc; continue;
+            if (sp >= STACK_LIMIT) ERR();
+            STK_PUSH(u256_zero()); ++pc; continue;
 
         case 0x60: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp >= 32) ERR();
+            if (sp >= STACK_LIMIT) ERR();
             gpu_u64 push_val = gpu_u64((pc+1 < code_size) ? CODE_BYTE(pc+1) : 0);
             if (pc + 2 < code_size) {
                 uchar next_op = CODE_BYTE(pc + 2);
                 if (next_op == 0x01 && sp >= 1 && gas >= GAS_VERYLOW) {
                     gas -= GAS_VERYLOW;
-                    stack[sp - 1] = u256_add(stack[sp - 1], u256_from(push_val));
+                    STK_SETTOP(u256_add(STK_TOP(), u256_from(push_val)));
                     pc += 3; continue;
                 }
             }
-            stack[sp++] = u256_from(push_val);
+            STK_PUSH(u256_from(push_val));
             pc += 2; continue;
         }
 
@@ -1005,8 +1043,8 @@ kernel void evm_execute(
         case 0x8c: case 0x8d: case 0x8e: case 0x8f: {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             uint n = op - 0x80 + 1;
-            if (n > sp || sp >= 32) ERR();
-            stack[sp] = stack[sp - n]; ++sp; ++pc; continue;
+            if (n > sp || sp >= STACK_LIMIT) ERR();
+            STK_PUSH(STK_GET(sp - n)); ++pc; continue;
         }
 
         case 0x90: case 0x91: case 0x92: case 0x93:
@@ -1017,14 +1055,14 @@ kernel void evm_execute(
             uint n = op - 0x90 + 1;
             if (n >= sp) ERR();
             uint idx = sp - 1 - n;
-            uint256 tmp = stack[sp - 1]; stack[sp - 1] = stack[idx]; stack[idx] = tmp;
+            uint256 tmp = STK_TOP(); STK_SETTOP(STK_GET(idx)); STK_SET(idx, tmp);
             ++pc; continue;
         }
 
         case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: {
             uint num_topics = op - 0xa0;
             if (sp < 2u + num_topics) ERR();
-            uint256 ov = stack[--sp]; uint256 sv = stack[--sp];
+            uint256 ov = STK_POP(); uint256 sv = STK_POP();
             if (sv.w[1]|sv.w[2]|sv.w[3]) ERR();
             ulong size = sv.w[0];
             if (!offset_in_bounds(ov, size)) ERR();
@@ -1034,7 +1072,7 @@ kernel void evm_execute(
             if (gas < log_gas) OOG(); gas -= log_gas;
             if (!expand_mem_range(mem, mem_size, gas, off, sz)) OOG();
             uint256 topics[4];
-            for (uint t = 0; t < num_topics; ++t) topics[t] = stack[--sp];
+            for (uint t = 0; t < num_topics; ++t) topics[t] = STK_POP();
             if (log_count >= MAX_LOGS_PER_TX) ERR();
             device LogEntry& e = logs[log_count];
             e.num_topics = num_topics;
@@ -1047,7 +1085,7 @@ kernel void evm_execute(
 
         case 0xf3: {
             if (sp < 2) ERR();
-            uint256 ov = stack[--sp]; uint256 sv = stack[--sp];
+            uint256 ov = STK_POP(); uint256 sv = STK_POP();
             if (sv.w[1]|sv.w[2]|sv.w[3]) ERR();
             ulong size = sv.w[0];
             if (!offset_in_bounds(ov, size)) ERR();
@@ -1059,7 +1097,7 @@ kernel void evm_execute(
         }
         case 0xfd: {
             if (sp < 2) ERR();
-            uint256 ov = stack[--sp]; uint256 sv = stack[--sp];
+            uint256 ov = STK_POP(); uint256 sv = STK_POP();
             if (sv.w[1]|sv.w[2]|sv.w[3]) ERR();
             ulong size = sv.w[0];
             if (!offset_in_bounds(ov, size)) ERR();
@@ -1082,7 +1120,7 @@ kernel void evm_execute(
 
         if (op >= 0x61 && op <= 0x7f) {
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
-            if (sp >= 32) ERR();
+            if (sp >= STACK_LIMIT) ERR();
             uint n = op - 0x60 + 1;
             uint256 val = u256_zero();
             uint start = pc + 1;
@@ -1090,7 +1128,7 @@ kernel void evm_execute(
                 uint bp = n-1-i;
                 val.w[bp/8] |= gpu_u64(CODE_BYTE(start+i)) << ((bp%8)*8);
             }
-            stack[sp++] = val;
+            STK_PUSH(val);
             pc += 1 + n;
             continue;
         }

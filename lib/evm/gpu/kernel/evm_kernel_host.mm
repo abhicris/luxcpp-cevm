@@ -75,6 +75,8 @@ private:
     CachedBuf cached_inputs_, cached_blob_, cached_outputs_, cached_outdata_;
     CachedBuf cached_mem_, cached_storage_, cached_stor_cnt_, cached_params_;
     CachedBuf cached_trans_, cached_trans_cnt_, cached_logs_, cached_log_cnt_, cached_ctx_;
+    // FIXED (Bug 1): per-tx overflow region for stack entries 256..1023.
+    CachedBuf cached_stack_deep_;
 
     // Serializes access to the cached buffers and the command queue submission
     // for this instance. Different instances are independent. We hold the lock
@@ -186,6 +188,8 @@ private:
         const size_t log_size        = num_txs * HOST_MAX_LOGS_PER_TX * sizeof(GpuLogEntry);
         const size_t log_cnt_size    = num_txs * sizeof(uint32_t);
         const size_t ctx_size        = sizeof(BlockContext);
+        // FIXED (Bug 1): per-tx 768-entry stack overflow region (uint256 = 32 B).
+        const size_t stack_deep_size = num_txs * HOST_STACK_DEEP * sizeof(uint256);
 
         // OPTIMIZATION: reuse cached MTLBuffers across calls. Eliminates the
         // ~13 fresh allocations/call that dominate small-batch latency.
@@ -208,10 +212,12 @@ private:
         id<MTLBuffer> buf_logs      = ensure_buf(cached_logs_, log_size, log_size);
         id<MTLBuffer> buf_log_cnt   = ensure_buf(cached_log_cnt_, log_cnt_size, log_cnt_size);
         id<MTLBuffer> buf_ctx       = ensure_buf_with(cached_ctx_, ctx_size, &ctx, ctx_size);
+        id<MTLBuffer> buf_stack_deep = ensure_buf(cached_stack_deep_, stack_deep_size, stack_deep_size);
 
         if (!buf_inputs || !buf_blob || !buf_outputs || !buf_outdata ||
             !buf_mem || !buf_storage || !buf_stor_cnt || !buf_params ||
-            !buf_trans || !buf_trans_cnt || !buf_logs || !buf_log_cnt || !buf_ctx)
+            !buf_trans || !buf_trans_cnt || !buf_logs || !buf_log_cnt || !buf_ctx ||
+            !buf_stack_deep)
             throw std::runtime_error("Metal buffer allocation failed");
 
         // Zero counter buffers at the start of each call (we don't zero the full
@@ -235,9 +241,10 @@ private:
         [enc setBuffer:buf_params    offset:0 atIndex:7];
         [enc setBuffer:buf_trans     offset:0 atIndex:8];
         [enc setBuffer:buf_trans_cnt offset:0 atIndex:9];
-        [enc setBuffer:buf_logs      offset:0 atIndex:10];
-        [enc setBuffer:buf_log_cnt   offset:0 atIndex:11];
-        [enc setBuffer:buf_ctx       offset:0 atIndex:12];
+        [enc setBuffer:buf_logs       offset:0 atIndex:10];
+        [enc setBuffer:buf_log_cnt    offset:0 atIndex:11];
+        [enc setBuffer:buf_ctx        offset:0 atIndex:12];
+        [enc setBuffer:buf_stack_deep offset:0 atIndex:13];
 
         NSUInteger tpg = pipeline.maxTotalThreadsPerThreadgroup;
         if (tpg > num_txs) tpg = num_txs;

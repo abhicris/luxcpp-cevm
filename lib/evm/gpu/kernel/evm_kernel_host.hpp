@@ -21,6 +21,14 @@ static constexpr uint32_t HOST_MAX_OUTPUT_PER_TX  = 1024;
 static constexpr uint32_t HOST_MAX_STORAGE_PER_TX = 64;
 static constexpr uint32_t HOST_MAX_LOGS_PER_TX    = 16;
 
+// FIXED (Bug 1): EVM stack capacity = 1024 entries (yellow paper §9.4.2).
+// Metal kernel splits the stack across thread-private (HOST_STACK_FAST,
+// hot path) and a device-memory overflow pool (HOST_STACK_DEEP, cold path).
+// The host pre-allocates the deep pool sized num_txs * HOST_STACK_DEEP * 32 B.
+static constexpr uint32_t HOST_STACK_LIMIT = 1024;
+static constexpr uint32_t HOST_STACK_FAST  = 256;
+static constexpr uint32_t HOST_STACK_DEEP  = HOST_STACK_LIMIT - HOST_STACK_FAST;
+
 struct TxInput
 {
     uint32_t code_offset;
