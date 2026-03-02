@@ -197,10 +197,12 @@ static inline uint256 u256_addmod(uint256 a,uint256 b,uint256 m) {
     return result;
 }
 
-// FIXED (Bug 1): the old loop dropped the i=3 carry (the guard `if(i+4<8)`
+// FIXED (Bug 2): the old loop dropped the i=3 carry (the guard `if(i+4<8)`
 // is false when i=3) AND failed to propagate further carries from
 // `r8[i+4] +=` if that wraparound. Now we add-with-carry through ALL
-// higher limbs.
+// higher limbs. This matters when both operands have high limbs set —
+// the high carry was silently dropped, producing a wrong remainder mod m.
+// Cross-checked against evmone u256::umul + intx mulmod on the parity corpus.
 static inline uint256 u256_mulmod(uint256 a, uint256 b, uint256 m) {
     if (u256_iszero(m)) return u256_zero();
     gpu_u64 r8[8] = {0,0,0,0,0,0,0,0};
