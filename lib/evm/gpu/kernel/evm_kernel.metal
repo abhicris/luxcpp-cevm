@@ -429,7 +429,14 @@ static inline gpu_i64 sstore_gas_eip2200(uint256 orig,uint256 cur,uint256 nv,thr
     return gpu_i64(GAS_SSTORE_NOOP);
 }
 
-// FIXED (Bug 3): ov.w[0] + extra wraps when ov.w[0] is near 2^64.
+// FIXED (Bug 4): the naive `ov.w[0] + extra > MAX_MEMORY_PER_TX` test wraps
+// when ov.w[0] is near 2^64 (e.g. an attacker pushes 2^64-1 as the offset).
+// Three-step bounds check:
+//   1) any high limb non-zero → out-of-range immediately
+//   2) low limb itself exceeds the per-tx memory cap → out-of-range
+//   3) sum wraps OR exceeds cap → out-of-range
+// All call sites (KECCAK256, CALLDATACOPY, CODECOPY, EXTCODECOPY, MLOAD,
+// MSTORE, MSTORE8, MCOPY, RETURN, REVERT, LOGN) route through this helper.
 static inline bool offset_in_bounds(uint256 v, ulong extra) {
     if (v.w[1] | v.w[2] | v.w[3]) return false;
     if (v.w[0] > MAX_MEMORY_PER_TX) return false;
@@ -673,6 +680,10 @@ kernel void evm_execute(
             ulong copy_gas = GAS_COPY * words;
             if (gas < copy_gas) OOG(); gas -= copy_gas;
             if (!expand_mem_range(mem, mem_size, gas, dest, size)) OOG();
+            // FIXED (Bug 5): src offset > UINT32_MAX or any high limb set
+            // ⇒ treat as past-end (zero-pad), per yellow paper. Without this
+            // the cast `uint(sv.w[0])` truncates and we'd read attacker-
+            // controlled bytes from inside the slice instead of zeroing.
             uint src_off = (sv.w[1]|sv.w[2]|sv.w[3] || sv.w[0] >= 0xFFFFFFFFUL)
                 ? calldata_size : uint(sv.w[0]);
             for (uint i = 0; i < size; ++i) {
@@ -698,6 +709,8 @@ kernel void evm_execute(
             ulong copy_gas = GAS_COPY * words;
             if (gas < copy_gas) OOG(); gas -= copy_gas;
             if (!expand_mem_range(mem, mem_size, gas, dest, size)) OOG();
+            // FIXED (Bug 5): src offset > UINT32_MAX or any high limb set
+            // ⇒ treat as past-end (zero-pad), same rationale as CALLDATACOPY.
             uint src_off = (sv.w[1]|sv.w[2]|sv.w[3] || sv.w[0] >= 0xFFFFFFFFUL)
                 ? code_size : uint(sv.w[0]);
             for (uint i = 0; i < size; ++i) {
