@@ -512,6 +512,14 @@ static inline bool offset_in_bounds(uint256 v, ulong extra) {
     if (sum > MAX_MEMORY_PER_TX) return false;
     return true;
 }
+// FIXED (Bug 10): memory cleanup contract. Each tx starts with mem_size=0,
+// and this helper writes zeros to every byte from `mem_size` up to the new
+// size before incrementing mem_size. Therefore the kernel does NOT depend
+// on the host pre-zeroing the per-tx slice — any prior dirty content is
+// overwritten on first access. The host's mem_pool slice may be reused
+// across batches without explicit memset (see ensure_buf in
+// evm_kernel_host.mm: tail-only scrub when shrinking, not full zero).
+// MLOAD/MSTORE never read from a byte that hasn't been written to first.
 static inline bool expand_mem_words(device uchar* mem, thread uint& mem_size,
                                     thread ulong& gas, uint new_words) {
     uint old_words = mem_size / 32;
