@@ -83,6 +83,17 @@ target_sources(
 target_link_libraries(evmone-unittests PRIVATE evmone evmone::evmmax evmone::experimental evmone::state evmone::testutils GTest::gtest GTest::gtest_main)
 target_include_directories(evmone-unittests PRIVATE ${evmone_private_include_dir})
 
+# CUDA EVM kernel spec tests. Only added when EVMONE_CUDA is on so the test
+# can pull in <cuda_runtime.h>-free `gpu/cuda/evm_kernel_host.hpp` and link
+# against the evm-cuda static library. Tests skip gracefully when the test
+# binary runs on a host with no CUDA device — see cuda_kernel_spec_test.cpp.
+if(EVMONE_CUDA AND TARGET evm-cuda)
+    target_sources(evmone-unittests PRIVATE cuda_kernel_spec_test.cpp)
+    target_link_libraries(evmone-unittests PRIVATE evm-cuda)
+    target_include_directories(evmone-unittests PRIVATE
+        ${PROJECT_SOURCE_DIR}/lib/evm)
+endif()
+
 gtest_discover_tests(
     evmone-unittests
     TEST_PREFIX ${PROJECT_NAME}/unittests/
