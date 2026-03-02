@@ -620,6 +620,22 @@ __device__ static constexpr unsigned long long GAS_TLOAD        = 100;
 __device__ static constexpr unsigned long long GAS_TSTORE       = 100;
 __device__ static constexpr unsigned long long GAS_BLOCKHASH    = 20;
 
+// Bug 8 — EIP-2929 access lists are intentionally NOT modelled here.
+// The kernel always charges the *warm* slot/account cost (SLOAD = 2100
+// instead of 2100/100 cold/warm; BALANCE/EXTCODE* = 100 warm only). This
+// matches the Metal sibling kernel's behaviour (see kernel/evm_kernel.metal,
+// constants block: GAS_BALANCE=100, GAS_EXTCODE=100). Reasons:
+//   1. The kernel runs one tx in isolation — there is no shared host-side
+//      access list to consult; the EIP-2929 cold/warm distinction would
+//      need a per-tx hash set that the host doesn't currently ship.
+//   2. The host falls back to CPU evmone for any tx whose result depends
+//      on accurate cold/warm accounting (state-modifying calls, complex
+//      access patterns) via the CallNotSupported status route.
+// A future change can pre-warm a tx's access list from the host side and
+// supply it as a 13th device buffer, but doing so requires a wire-format
+// bump that touches the dispatcher and Go bridge — out of scope for the
+// in-place kernel correctness pass tracked by this branch.
+
 // keccak256 of empty input (hex). EXTCODEHASH of an account with no code.
 __device__ static const unsigned char KECCAK_EMPTY[32] = {
     0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
@@ -1192,14 +1208,26 @@ __global__ void evm_execute_kernel(
             unsigned long long copy_gas = GAS_COPY * words;
             if (gas < copy_gas) OOG(); gas -= copy_gas;
             if (!expand_mem_range(mem, mem_size, gas, dest, size)) OOG();
-            // src offset: if it overflows 32 bits, treat it as past-end (zero pad).
-            unsigned int src_off = (sv.w[1] | sv.w[2] | sv.w[3] || sv.w[0] >= 0xFFFFFFFFULL)
-                                       ? calldata_size
-                                       : (unsigned int)sv.w[0];
-            for (unsigned int i = 0; i < size; ++i)
+            // Bug 5: src offset can be a full 256-bit value. If the high
+            // limbs are nonzero OR if src+size would overflow a 64-bit add,
+            // the spec says treat the whole region as zero-padded past end
+            // of calldata (no calldata bytes copied).
+            const bool src_oob =
+                (sv.w[1] | sv.w[2] | sv.w[3]) ||
+                (sv.w[0] >= (unsigned long long)calldata_size) ||
+                (sv.w[0] + (unsigned long long)size < sv.w[0]);  // wrap
+            if (src_oob)
             {
-                unsigned int s = src_off + i;
-                mem[dest + i] = (s < calldata_size) ? calldata[s] : 0;
+                for (unsigned int i = 0; i < size; ++i) mem[dest + i] = 0;
+            }
+            else
+            {
+                const unsigned int src_off = (unsigned int)sv.w[0];
+                for (unsigned int i = 0; i < size; ++i)
+                {
+                    const unsigned int s = src_off + i;
+                    mem[dest + i] = (s < calldata_size) ? calldata[s] : 0;
+                }
             }
             ++pc; continue;
         }
@@ -1223,13 +1251,24 @@ __global__ void evm_execute_kernel(
             unsigned long long copy_gas = GAS_COPY * words;
             if (gas < copy_gas) OOG(); gas -= copy_gas;
             if (!expand_mem_range(mem, mem_size, gas, dest, size)) OOG();
-            unsigned int src_off = (sv.w[1] | sv.w[2] | sv.w[3] || sv.w[0] >= 0xFFFFFFFFULL)
-                                       ? code_size
-                                       : (unsigned int)sv.w[0];
-            for (unsigned int i = 0; i < size; ++i)
+            // Same OOB rule as CALLDATACOPY (Bug 5): zero-pad if source
+            // offset can't possibly overlap the bytecode.
+            const bool src_oob =
+                (sv.w[1] | sv.w[2] | sv.w[3]) ||
+                (sv.w[0] >= (unsigned long long)code_size) ||
+                (sv.w[0] + (unsigned long long)size < sv.w[0]);
+            if (src_oob)
             {
-                unsigned int s = src_off + i;
-                mem[dest + i] = (s < code_size) ? code_dev[s] : 0;
+                for (unsigned int i = 0; i < size; ++i) mem[dest + i] = 0;
+            }
+            else
+            {
+                const unsigned int src_off = (unsigned int)sv.w[0];
+                for (unsigned int i = 0; i < size; ++i)
+                {
+                    const unsigned int s = src_off + i;
+                    mem[dest + i] = (s < code_size) ? code_dev[s] : 0;
+                }
             }
             ++pc; continue;
         }
