@@ -1095,7 +1095,10 @@ kernel void evm_execute(
             continue;
         }
 
-        // FIXED (Bug 2): unrecognized opcodes consume ALL gas (matches 0xFE INVALID).
+        // FIXED (Bug 3): unrecognized opcode consumes ALL gas (matches 0xFE
+        // INVALID semantics — yellow paper §H, instructions_traits.cpp::is_valid).
+        // ERR() would consume only the partial cost incurred so far which
+        // diverges from CPU evmone and breaks consensus.
         ERRA();
     }
 
