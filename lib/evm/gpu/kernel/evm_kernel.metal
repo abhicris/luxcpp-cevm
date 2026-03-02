@@ -415,12 +415,18 @@ static inline bool original_value_lookup(thread OriginalEntry* o,uint n,uint256 
 static inline void original_value_record(thread OriginalEntry* o,thread uint& n,uint256 s,uint256 v){
     for(uint i=0;i<n;++i)if(o[i].valid&&u256_eq(o[i].key,s))return;
     if(n<MAX_STORAGE_PER_TX){o[n].key=s;o[n].value=v;o[n].valid=true;n++;}}
-static inline ulong sstore_gas_eip2200(uint256 orig,uint256 cur,uint256 nv,thread ulong& rc){
-    if(u256_eq(nv,cur))return GAS_SSTORE_NOOP;
-    if(u256_eq(orig,cur)){if(u256_iszero(orig))return GAS_SSTORE_SET;if(u256_iszero(nv))rc+=GAS_SSTORE_REFUND;return GAS_SSTORE_RESET;}
-    if(!u256_iszero(orig)){if(u256_iszero(cur))rc-=GAS_SSTORE_REFUND;else if(u256_iszero(nv))rc+=GAS_SSTORE_REFUND;}
-    if(u256_eq(nv,orig)){if(u256_iszero(orig))rc+=GAS_SSTORE_SET-GAS_SSTORE_NOOP;else rc+=GAS_SSTORE_RESET-GAS_SSTORE_NOOP;}
-    return GAS_SSTORE_NOOP;
+// FIXED (Bug 6): refund_counter MUST be signed. EIP-2200 (and EIP-3529) refund
+// logic decrements `rc -= GAS_SSTORE_REFUND` when an originally-non-zero slot
+// has been set to zero earlier in the tx and is now overwritten with a
+// different non-zero value; if `rc` is unsigned the underflow wraps to a
+// huge positive number and inflates the refund cap at end-of-tx, leaking gas
+// to the caller. evmone tracks this as int64_t (instructions_storage.cpp).
+static inline gpu_i64 sstore_gas_eip2200(uint256 orig,uint256 cur,uint256 nv,thread gpu_i64& rc){
+    if(u256_eq(nv,cur))return gpu_i64(GAS_SSTORE_NOOP);
+    if(u256_eq(orig,cur)){if(u256_iszero(orig))return gpu_i64(GAS_SSTORE_SET);if(u256_iszero(nv))rc+=gpu_i64(GAS_SSTORE_REFUND);return gpu_i64(GAS_SSTORE_RESET);}
+    if(!u256_iszero(orig)){if(u256_iszero(cur))rc-=gpu_i64(GAS_SSTORE_REFUND);else if(u256_iszero(nv))rc+=gpu_i64(GAS_SSTORE_REFUND);}
+    if(u256_eq(nv,orig)){if(u256_iszero(orig))rc+=gpu_i64(GAS_SSTORE_SET-GAS_SSTORE_NOOP);else rc+=gpu_i64(GAS_SSTORE_RESET-GAS_SSTORE_NOOP);}
+    return gpu_i64(GAS_SSTORE_NOOP);
 }
 
 // FIXED (Bug 3): ov.w[0] + extra wraps when ov.w[0] is near 2^64.
@@ -499,7 +505,7 @@ kernel void evm_execute(
     uint256 stack[32];
     uint sp = 0;
     ulong gas = inp.gas_limit;
-    ulong refund_counter = 0;
+    gpu_i64 refund_counter = 0;  // FIXED (Bug 6): signed to detect underflow
     uint pc = 0;
     uint mem_size = 0;
     ulong gas_start = gas;
@@ -508,10 +514,15 @@ kernel void evm_execute(
     uint orig_count = 0;
     for (uint i = 0; i < MAX_STORAGE_PER_TX; ++i) orig_storage[i].valid = false;
 
+    // FIXED (Bug 6 cont.): refund_counter is gpu_i64; cast at emit time. The
+    // wire format `gas_refund` is unsigned; a negative final counter (e.g.
+    // unbalanced SSTORE history) is surfaced as 0 so we never propagate
+    // underflowed garbage to the host.
+    #define REFUND_RAW() (refund_counter < 0 ? 0UL : ulong(refund_counter))
     #define EMIT(st, gu, gr, os) do { out.status=(st); out.gas_used=(gu); out.gas_refund=(gr); out.output_size=(os); return; } while(0)
-    #define OOG()  EMIT(3, gas_start, refund_counter, 0)
-    #define ERR()  EMIT(4, gas_start - gas, refund_counter, 0)
-    #define ERRA() EMIT(4, gas_start, refund_counter, 0)
+    #define OOG()  EMIT(3, gas_start, 0UL, 0)
+    #define ERR()  EMIT(4, gas_start - gas, 0UL, 0)
+    #define ERRA() EMIT(4, gas_start, 0UL, 0)
 
     while (pc < code_size)
     {
@@ -519,7 +530,7 @@ kernel void evm_execute(
 
         switch (op)
         {
-        case 0x00: EMIT(0, gas_start - gas, refund_counter, 0);
+        case 0x00: EMIT(0, gas_start - gas, REFUND_RAW(), 0);
 
         case 0x01: { if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
             if (sp < 2) ERR(); uint256 a = stack[--sp]; stack[sp - 1] = u256_add(a, stack[sp - 1]); ++pc; continue; }
@@ -844,8 +855,8 @@ kernel void evm_execute(
             for (uint i=stor_count;i>0;--i) if (u256_eq(storage[i-1].key,slot)){current=storage[i-1].value;found=true;break;}
             original_value_record(orig_storage,orig_count,slot,current);
             uint256 original = u256_zero(); original_value_lookup(orig_storage,orig_count,slot,original);
-            ulong sc = sstore_gas_eip2200(original,current,val,refund_counter);
-            if (gas < sc) OOG(); gas -= sc;
+            gpu_i64 sc = sstore_gas_eip2200(original,current,val,refund_counter);
+            if (gas < ulong(sc)) OOG(); gas -= ulong(sc);
             if (found){for(uint i=stor_count;i>0;--i)if(u256_eq(storage[i-1].key,slot)){storage[i-1].value=val;break;}}
             else {
                 // Capacity overflow ⇒ Error AFTER gas consumption (matches
@@ -1020,7 +1031,7 @@ kernel void evm_execute(
             if (!expand_mem_range(mem, mem_size, gas, off, sz)) OOG();
             uint csz = (sz>MAX_OUTPUT_PER_TX)?MAX_OUTPUT_PER_TX:sz;
             for (uint i=0;i<csz;++i) output[i]=mem[off+i];
-            EMIT(1, gas_start-gas, refund_counter, csz);
+            EMIT(1, gas_start-gas, REFUND_RAW(), csz);
         }
         case 0xfd: {
             if (sp < 2) ERR();
@@ -1032,13 +1043,15 @@ kernel void evm_execute(
             if (!expand_mem_range(mem, mem_size, gas, off, sz)) OOG();
             uint csz = (sz>MAX_OUTPUT_PER_TX)?MAX_OUTPUT_PER_TX:sz;
             for (uint i=0;i<csz;++i) output[i]=mem[off+i];
-            EMIT(2, gas_start-gas, refund_counter, csz);
+            // REVERT clears the refund counter per yellow paper / evmone:
+            // a reverted call does not earn refunds.
+            EMIT(2, gas_start-gas, 0UL, csz);
         }
-        case 0xfe: EMIT(4, gas_start, refund_counter, 0);
+        case 0xfe: EMIT(4, gas_start, 0UL, 0);
 
         case 0xf0: case 0xf1: case 0xf2: case 0xf4:
         case 0xf5: case 0xfa: case 0xff:
-            EMIT(5, gas_start-gas, refund_counter, 0);
+            EMIT(5, gas_start-gas, 0UL, 0);
 
         default: break;
         }
@@ -1062,9 +1075,10 @@ kernel void evm_execute(
         ERRA();
     }
 
-    EMIT(0, gas_start - gas, refund_counter, 0);
+    EMIT(0, gas_start - gas, REFUND_RAW(), 0);
 
     #undef EMIT
+    #undef REFUND_RAW
     #undef OOG
     #undef ERR
     #undef ERRA
