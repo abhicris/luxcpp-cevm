@@ -77,6 +77,8 @@ private:
     CachedBuf cached_trans_, cached_trans_cnt_, cached_logs_, cached_log_cnt_, cached_ctx_;
     // FIXED (Bug 1): per-tx overflow region for stack entries 256..1023.
     CachedBuf cached_stack_deep_;
+    // FIXED (Bug 7): pre-computed JUMPDEST bitmap pool.
+    CachedBuf cached_jumpdest_;
 
     // Serializes access to the cached buffers and the command queue submission
     // for this instance. Different instances are independent. We hold the lock
@@ -155,6 +157,13 @@ private:
         std::vector<uint8_t> blob(total_blob, 0);
         uint32_t offset = 0;
 
+        // FIXED (Bug 7): pre-compute JUMPDEST bitmap once per tx. One uint32
+        // word covers 32 code bytes, so the per-tx word count is
+        // ceil(code_size / 32). We fill `jumpdest_bitmap` linearly and write
+        // each tx's offset into TxInput.
+        std::vector<uint32_t> jumpdest_bitmap;
+        jumpdest_bitmap.reserve(num_txs * 8);  // expect ~256 B avg
+
         for (size_t i = 0; i < num_txs; ++i)
         {
             const auto& tx = txs[i];
@@ -174,6 +183,26 @@ private:
             inputs[i].caller = tx.caller;
             inputs[i].address = tx.address;
             inputs[i].value = tx.value;
+
+            // Build the bitmap for this tx. One linear pass over bytecode
+            // skipping PUSHN immediates; mark JUMPDEST positions.
+            const uint32_t code_sz = inputs[i].code_size;
+            const uint32_t bitmap_words = (code_sz + 31) / 32;
+            inputs[i].jumpdest_bitmap_offset = static_cast<uint32_t>(jumpdest_bitmap.size());
+            inputs[i].jumpdest_bitmap_words  = bitmap_words;
+            jumpdest_bitmap.resize(jumpdest_bitmap.size() + bitmap_words, 0u);
+            uint32_t* row = jumpdest_bitmap.data() + inputs[i].jumpdest_bitmap_offset;
+            uint32_t k = 0;
+            while (k < code_sz)
+            {
+                const uint8_t op = tx.code[k];
+                if (op == 0x5b)  // JUMPDEST
+                    row[k / 32] |= (1u << (k % 32));
+                if (op >= 0x60 && op <= 0x7f)
+                    k += static_cast<uint32_t>(op - 0x60 + 2);
+                else
+                    k += 1;
+            }
         }
 
         const size_t input_size      = num_txs * sizeof(TxInput);
@@ -190,6 +219,10 @@ private:
         const size_t ctx_size        = sizeof(BlockContext);
         // FIXED (Bug 1): per-tx 768-entry stack overflow region (uint256 = 32 B).
         const size_t stack_deep_size = num_txs * HOST_STACK_DEEP * sizeof(uint256);
+        // FIXED (Bug 7): JUMPDEST bitmap pool sized to fit all txs' bitmaps.
+        // At least 1 word so the buffer is non-empty when no tx has bytecode.
+        const size_t jumpdest_size   = std::max<size_t>(jumpdest_bitmap.size() * sizeof(uint32_t),
+                                                        sizeof(uint32_t));
 
         // OPTIMIZATION: reuse cached MTLBuffers across calls. Eliminates the
         // ~13 fresh allocations/call that dominate small-batch latency.
@@ -213,11 +246,15 @@ private:
         id<MTLBuffer> buf_log_cnt   = ensure_buf(cached_log_cnt_, log_cnt_size, log_cnt_size);
         id<MTLBuffer> buf_ctx       = ensure_buf_with(cached_ctx_, ctx_size, &ctx, ctx_size);
         id<MTLBuffer> buf_stack_deep = ensure_buf(cached_stack_deep_, stack_deep_size, stack_deep_size);
+        id<MTLBuffer> buf_jumpdest   = ensure_buf_with(
+            cached_jumpdest_, jumpdest_size,
+            jumpdest_bitmap.empty() ? nullptr : jumpdest_bitmap.data(),
+            jumpdest_bitmap.size() * sizeof(uint32_t));
 
         if (!buf_inputs || !buf_blob || !buf_outputs || !buf_outdata ||
             !buf_mem || !buf_storage || !buf_stor_cnt || !buf_params ||
             !buf_trans || !buf_trans_cnt || !buf_logs || !buf_log_cnt || !buf_ctx ||
-            !buf_stack_deep)
+            !buf_stack_deep || !buf_jumpdest)
             throw std::runtime_error("Metal buffer allocation failed");
 
         // Zero counter buffers at the start of each call (we don't zero the full
@@ -245,6 +282,7 @@ private:
         [enc setBuffer:buf_log_cnt    offset:0 atIndex:11];
         [enc setBuffer:buf_ctx        offset:0 atIndex:12];
         [enc setBuffer:buf_stack_deep offset:0 atIndex:13];
+        [enc setBuffer:buf_jumpdest   offset:0 atIndex:14];
 
         NSUInteger tpg = pipeline.maxTotalThreadsPerThreadgroup;
         if (tpg > num_txs) tpg = num_txs;

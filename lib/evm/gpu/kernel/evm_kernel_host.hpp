@@ -39,6 +39,12 @@ struct TxInput
     uint256  caller;
     uint256  address;
     uint256  value;
+    // FIXED (Bug 7): pre-computed JUMPDEST bitmap location. Offset is in
+    // uint32 words into a per-call jumpdest_bitmap_pool buffer. words tells
+    // the kernel how big the bitmap is; words == 0 ⇒ host did not
+    // pre-compute, kernel falls back to the linear scan.
+    uint32_t jumpdest_bitmap_offset;
+    uint32_t jumpdest_bitmap_words;
 };
 
 struct TxOutput

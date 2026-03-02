@@ -351,6 +351,10 @@ static void keccak256_dev(device const uchar* input, uint len,
 struct TxInput {
     uint code_offset; uint code_size; uint calldata_offset; uint calldata_size;
     ulong gas_limit; uint256 caller; uint256 address; uint256 value;
+    // FIXED (Bug 7): offset (in uint32 words) into jumpdest_bitmap_pool for
+    // this tx. Host pre-computes the bitmap during dispatch; kernel reads
+    // bit `target` from `bitmap_pool[offset + target/32]`.
+    uint jumpdest_bitmap_offset; uint jumpdest_bitmap_words;
 };
 struct TxOutput {
     uint status; ulong gas_used; ulong gas_refund; uint output_size;
@@ -420,7 +424,24 @@ constant uchar KECCAK_EMPTY[32] = {
     0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
 };
 
-static inline bool is_valid_jumpdest(device const uchar* code, uint code_size, uint target) {
+// FIXED (Bug 7): O(1) JUMPDEST validation via host-precomputed bitmap.
+// The previous scan-from-byte-0 was O(code_size) per JUMP/JUMPI — pathological
+// for tight loops with many jumps. Host now writes one bit per code byte
+// (1 = reachable JUMPDEST, 0 = otherwise) into `jumpdest_bitmap_pool`. The
+// kernel reads the bit at the target in constant time.
+//
+// `bitmap` is a packed uint32 array: 32 bytes per word, bit i of word k is
+// set iff code byte (k*32 + i) is a valid JUMPDEST.
+static inline bool is_valid_jumpdest_bitmap(device const uint* bitmap,
+                                            uint code_size, uint target) {
+    if (target >= code_size) return false;
+    return ((bitmap[target / 32] >> (target % 32)) & 1u) != 0u;
+}
+
+// Fallback for callers that don't have a bitmap (e.g. kernel CPU path
+// re-using the old linear scan).
+static inline bool is_valid_jumpdest_scan(device const uchar* code,
+                                          uint code_size, uint target) {
     if (target >= code_size || code[target] != 0x5b) return false;
     uint i = 0;
     while (i < target) { uchar op = code[i]; if (op >= 0x60 && op <= 0x7f) i += (op-0x60+2); else i++; }
@@ -500,8 +521,9 @@ kernel void evm_execute(
     device uint*                log_counts          [[buffer(11)]],
     device const BlockContext*  block_ctx           [[buffer(12)]],
     device uint256*             stack_overflow_pool [[buffer(13)]],
-    uint tid                                     [[thread_position_in_grid]],
-    uint tgid                                    [[threadgroup_position_in_grid]])
+    device const uint*          jumpdest_bitmap_pool[[buffer(14)]],
+    uint tid                                        [[thread_position_in_grid]],
+    uint tgid                                       [[threadgroup_position_in_grid]])
 {
     uint num_txs = params[0];
     if (tid >= num_txs) return;
@@ -518,6 +540,12 @@ kernel void evm_execute(
     device uint& log_count = log_counts[tid];
     // Per-tx overflow region for stack entries STACK_FAST..STACK_LIMIT-1.
     device uint256* stack_deep = stack_overflow_pool + ulong(tid) * STACK_DEEP;
+    // FIXED (Bug 7): per-tx pre-computed JUMPDEST bitmap. nullptr-equivalent
+    // (offset = 0 AND words = 0) means "host did not precompute" → fall back
+    // to the linear scan path. This keeps backward compatibility with hosts
+    // that don't yet populate the bitmap.
+    device const uint* jumpdest_bitmap = jumpdest_bitmap_pool + inp.jumpdest_bitmap_offset;
+    bool has_jumpdest_bitmap = inp.jumpdest_bitmap_words > 0;
 
     device const uchar* code_dev = blob + inp.code_offset;
     uint code_size = inp.code_size;
@@ -935,7 +963,12 @@ kernel void evm_execute(
             uint256 dv = STK_POP();
             if (dv.w[1]|dv.w[2]|dv.w[3]||dv.w[0]>=code_size) ERR();
             uint dest = uint(dv.w[0]);
-            if (!is_valid_jumpdest(code_dev,code_size,dest)) ERR();
+            // FIXED (Bug 7): O(1) bitmap lookup; fall back to linear scan
+            // when the host did not pre-compute the bitmap.
+            bool ok = has_jumpdest_bitmap
+                          ? is_valid_jumpdest_bitmap(jumpdest_bitmap, code_size, dest)
+                          : is_valid_jumpdest_scan(code_dev, code_size, dest);
+            if (!ok) ERR();
             pc = dest; continue;
         }
         case 0x57: {
@@ -945,7 +978,10 @@ kernel void evm_execute(
             if (!u256_iszero(cond)) {
                 if (dv.w[1]|dv.w[2]|dv.w[3]||dv.w[0]>=code_size) ERR();
                 uint dest = uint(dv.w[0]);
-                if (!is_valid_jumpdest(code_dev,code_size,dest)) ERR();
+                bool ok = has_jumpdest_bitmap
+                              ? is_valid_jumpdest_bitmap(jumpdest_bitmap, code_size, dest)
+                              : is_valid_jumpdest_scan(code_dev, code_size, dest);
+                if (!ok) ERR();
                 pc = dest; continue;
             }
             ++pc; continue;
