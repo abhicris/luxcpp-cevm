@@ -793,8 +793,9 @@ __device__ unsigned long long sstore_gas_eip2200(const uint256& orig,
 
 // =============================================================================
 // Memory expansion helper. Charges incremental gas; returns false on OOG.
-// FIXED (Bug 3): the old test ov.w[0] + 32 > MAX_MEMORY_PER_TX wraps when
-// ov.w[0] is near 2^64. We now check the high limbs and the raw value first.
+// Bug 4: the original test `ov.w[0] + 32 > MAX_MEMORY_PER_TX` wraps when
+// ov.w[0] is near 2^64. We now check the high limbs and the raw value first
+// AND verify that the addition itself does not wrap.
 // =============================================================================
 
 __device__ __forceinline__ bool offset_in_bounds(const uint256& v,
@@ -1785,9 +1786,9 @@ __global__ void evm_execute_kernel(
             continue;
         }
 
-        // FIXED (Bug 2): unrecognized opcodes now consume ALL gas, matching
-        // the explicit 0xFE INVALID. Before, `ERR()` reported the partial
-        // consumed-so-far amount which is consensus-incorrect.
+        // Bug 3: unrecognized opcodes consume ALL gas, matching the
+        // explicit 0xFE INVALID. ERR() would report partial-consumed which
+        // is consensus-incorrect.
         ERRA();
     }
 
