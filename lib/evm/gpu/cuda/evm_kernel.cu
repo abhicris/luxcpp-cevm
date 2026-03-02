@@ -629,24 +629,64 @@ __device__ static const unsigned char KECCAK_EMPTY[32] = {
 };
 
 // =============================================================================
-// JUMPDEST validation — same algorithm as Metal: scan from byte 0 skipping
-// PUSHN immediates; valid only if the linear cursor lands exactly on target
-// AND code[target] == 0x5b.
+// JUMPDEST validation (Bug 7).
+//
+// Naive impl: scan from byte 0 every time JUMP/JUMPI fires. That's O(N) per
+// jump and O(N²) for tight loops. Fix: build a valid-target bitmap ONCE at
+// kernel entry — one bit per code byte, set iff that byte is reachable as
+// instruction boundary AND code[byte] == 0x5b. Subsequent checks are O(1).
 // =============================================================================
 
-__device__ bool is_valid_jumpdest(const unsigned char* __restrict__ code,
-                                  unsigned int code_size,
-                                  unsigned int target)
+// One entry per 64 code bytes. EIP-3860 caps initcode at 49152 bytes; the
+// deployed-code cap is 24576 (EIP-170). 49152 / 64 = 768 entries = 6 KiB
+// local memory per thread. Anything above is rejected at JUMP/JUMPI time.
+__device__ static constexpr unsigned int JUMPDEST_BITMAP_WORDS = 768;
+__device__ static constexpr unsigned int JUMPDEST_BITMAP_MAX_BYTES =
+    JUMPDEST_BITMAP_WORDS * 64;
+
+__device__ __forceinline__ void build_jumpdest_bitmap(
+    const unsigned char* __restrict__ code,
+    unsigned int code_size,
+    unsigned long long* __restrict__ bitmap)
 {
-    if (target >= code_size || code[target] != 0x5b) return false;
+    for (unsigned int i = 0; i < JUMPDEST_BITMAP_WORDS; ++i) bitmap[i] = 0;
     unsigned int i = 0;
-    while (i < target)
+    // Only walk up to whichever is smaller (cap or actual size). Bytes
+    // beyond the cap can never be valid JUMP targets — JUMP also checks
+    // dest < code_size, so attempting to jump past the cap returns false.
+    const unsigned int walk =
+        (code_size < JUMPDEST_BITMAP_MAX_BYTES) ? code_size : JUMPDEST_BITMAP_MAX_BYTES;
+    while (i < walk)
     {
         unsigned char op = code[i];
-        if (op >= 0x60 && op <= 0x7f) i += (op - 0x60 + 2);
-        else                          i += 1;
+        if (op == 0x5b)
+        {
+            // Reachable JUMPDEST at byte i.
+            bitmap[i >> 6] |= (1ULL << (i & 63));
+            ++i;
+        }
+        else if (op >= 0x60 && op <= 0x7f)
+        {
+            // PUSHN: skip the N immediate bytes (with overflow guard).
+            unsigned int step = (unsigned int)(op - 0x60 + 2);
+            if (i > walk - step) break;  // would go past end
+            i += step;
+        }
+        else
+        {
+            ++i;
+        }
     }
-    return i == target;
+}
+
+__device__ __forceinline__ bool is_valid_jumpdest(
+    const unsigned long long* __restrict__ bitmap,
+    unsigned int code_size,
+    unsigned int target)
+{
+    if (target >= code_size) return false;
+    if ((target >> 6) >= JUMPDEST_BITMAP_WORDS) return false;
+    return ((bitmap[target >> 6] >> (target & 63)) & 1ULL) != 0;
 }
 
 // =============================================================================
@@ -817,6 +857,10 @@ __global__ void evm_execute_kernel(
     for (unsigned int i = 0; i < cached_size; ++i) code_cache[i] = code_dev[i];
 
     #define CODE_BYTE(idx) ((idx) < cached_size ? code_cache[(idx)] : code_dev[(idx)])
+
+    // Bug 7: build the JUMPDEST bitmap once. After this every JUMP/JUMPI is O(1).
+    unsigned long long jumpdest_bitmap[JUMPDEST_BITMAP_WORDS];
+    build_jumpdest_bitmap(code_dev, code_size, jumpdest_bitmap);
 
     // EVM stack: spec depth is 1024 (EIP-3074 / Yellow Paper). Bug 1.
     uint256 stack[STACK_LIMIT];
@@ -1420,16 +1464,16 @@ __global__ void evm_execute_kernel(
             ++pc; continue;
         }
 
-        case 0x56: { // JUMP
+        case 0x56: { // JUMP — O(1) bitmap lookup (Bug 7).
             if (gas < GAS_MID) OOG(); gas -= GAS_MID;
             if (sp < 1) ERR();
             uint256 dv = stack[--sp];
             if (dv.w[1] | dv.w[2] | dv.w[3] || dv.w[0] >= code_size) ERR();
             unsigned int dest = (unsigned int)dv.w[0];
-            if (!is_valid_jumpdest(code_dev, code_size, dest)) ERR();
+            if (!is_valid_jumpdest(jumpdest_bitmap, code_size, dest)) ERR();
             pc = dest; continue;
         }
-        case 0x57: { // JUMPI
+        case 0x57: { // JUMPI — O(1) bitmap lookup (Bug 7).
             if (gas < GAS_HIGH) OOG(); gas -= GAS_HIGH;
             if (sp < 2) ERR();
             uint256 dv   = stack[--sp];
@@ -1438,7 +1482,7 @@ __global__ void evm_execute_kernel(
             {
                 if (dv.w[1] | dv.w[2] | dv.w[3] || dv.w[0] >= code_size) ERR();
                 unsigned int dest = (unsigned int)dv.w[0];
-                if (!is_valid_jumpdest(code_dev, code_size, dest)) ERR();
+                if (!is_valid_jumpdest(jumpdest_bitmap, code_size, dest)) ERR();
                 pc = dest; continue;
             }
             ++pc; continue;
