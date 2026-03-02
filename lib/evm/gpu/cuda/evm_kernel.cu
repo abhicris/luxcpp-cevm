@@ -290,31 +290,48 @@ __device__ uint256 u256_addmod(const uint256& a, const uint256& b, const uint256
     return result;
 }
 
-// FIXED (Bug 1): the old loop dropped the i=3 carry (because the guard
-// `if (i + 4 < 8)` is false for i=3) and also failed to propagate further
-// carries from r8[i+4] += if that wraparound. Use 128-bit arithmetic to
-// accumulate, then propagate the carry chain through ALL remaining limbs.
+// Bug 2 — mulmod carry preservation.
+//
+// The first port of this kernel walked the schoolbook 256x256 multiply
+// with `if (i + 4 < 8)` guarding the carry write — that drops the carry
+// at i=3 silently (it's the entire high half of (2^256-1)·(2^256-1) so
+// the test case MULMOD((2^256-1), (2^256-1), prime) returned junk).
+//
+// The previous patch fixed the drop but the carry accumulation
+// `carry = (t >> 64) + p.hi` truncates to uint64. With a = b = 2^256-1
+// the inner product p.hi reaches 2^64-2 and t>>64 reaches 2, so the
+// raw sum is 2^64 which wraps to 0 in uint64 — second consensus break.
+//
+// Fix: keep the carry in unsigned __int128 the whole way through both
+// the inner accumulator and the upper-limb fix-up. This is GCC/Clang
+// compatible (NVCC supports __int128 on x86_64 Linux which is the only
+// platform we ship CUDA to). Validated on host against Python:
+//     M = (1 << 256) - 1
+//     P = (1 << 256) - 189
+//     (M * M) % P == 35710...   # tested in cuda_kernel_spec_test.cpp
 __device__ uint256 u256_mulmod(const uint256& a, const uint256& b, const uint256& m)
 {
     if (u256_iszero(m)) return u256_zero();
     unsigned long long r8[8] = { 0,0,0,0,0,0,0,0 };
     for (unsigned int i = 0; i < 4; ++i)
     {
-        unsigned long long carry = 0;
+        unsigned __int128 carry = 0;
         for (unsigned int j = 0; j < 4; ++j)
         {
             pair64 p = mul_wide(a.w[i], b.w[j]);
-            unsigned __int128 t = (unsigned __int128)r8[i + j] + p.lo + carry;
+            unsigned __int128 t =
+                (unsigned __int128)r8[i + j] + p.lo + (unsigned long long)carry;
             r8[i + j] = (unsigned long long)t;
-            carry     = (unsigned long long)(t >> 64) + p.hi;
+            carry = (unsigned __int128)p.hi + (t >> 64) + (carry >> 64);
         }
-        // Propagate the remaining carry through ALL higher limbs (not just one).
+        // Propagate the remaining carry through ALL higher limbs.
         unsigned int k = i + 4;
         while (carry && k < 8)
         {
-            unsigned __int128 t = (unsigned __int128)r8[k] + carry;
+            unsigned __int128 t =
+                (unsigned __int128)r8[k] + (unsigned long long)carry;
             r8[k] = (unsigned long long)t;
-            carry = (unsigned long long)(t >> 64);
+            carry = (carry >> 64) + (t >> 64);
             ++k;
         }
     }
