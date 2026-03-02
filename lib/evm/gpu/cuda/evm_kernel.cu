@@ -689,27 +689,31 @@ __device__ void original_value_record(OriginalEntry* o, unsigned int& n,
     }
 }
 
+// EIP-2200 + EIP-3529 SSTORE gas. The refund counter `rc` is *signed*: the
+// "set zero from non-zero, then later reset to non-zero" path subtracts
+// GAS_SSTORE_REFUND from the running total, which can dip below zero
+// transiently (Bug 6). We clamp to >=0 at the end of execution.
 __device__ unsigned long long sstore_gas_eip2200(const uint256& orig,
                                                  const uint256& cur,
                                                  const uint256& nv,
-                                                 unsigned long long& rc)
+                                                 long long& rc)
 {
     if (u256_eq(nv, cur)) return GAS_SSTORE_NOOP;
     if (u256_eq(orig, cur))
     {
         if (u256_iszero(orig))      return GAS_SSTORE_SET;
-        if (u256_iszero(nv))        rc += GAS_SSTORE_REFUND;
+        if (u256_iszero(nv))        rc += (long long)GAS_SSTORE_REFUND;
         return GAS_SSTORE_RESET;
     }
     if (!u256_iszero(orig))
     {
-        if (u256_iszero(cur))       rc -= GAS_SSTORE_REFUND;
-        else if (u256_iszero(nv))   rc += GAS_SSTORE_REFUND;
+        if (u256_iszero(cur))       rc -= (long long)GAS_SSTORE_REFUND;
+        else if (u256_iszero(nv))   rc += (long long)GAS_SSTORE_REFUND;
     }
     if (u256_eq(nv, orig))
     {
-        if (u256_iszero(orig))      rc += GAS_SSTORE_SET   - GAS_SSTORE_NOOP;
-        else                        rc += GAS_SSTORE_RESET - GAS_SSTORE_NOOP;
+        if (u256_iszero(orig))      rc += (long long)(GAS_SSTORE_SET   - GAS_SSTORE_NOOP);
+        else                        rc += (long long)(GAS_SSTORE_RESET - GAS_SSTORE_NOOP);
     }
     return GAS_SSTORE_NOOP;
 }
@@ -818,7 +822,11 @@ __global__ void evm_execute_kernel(
     uint256 stack[STACK_LIMIT];
     unsigned int       sp  = 0;
     unsigned long long gas = inp.gas_limit;
-    unsigned long long refund_counter = 0;
+    // Bug 6: refund counter must be signed — EIP-2200 SSTORE rules can
+    // subtract from it transiently. EIP-3529 also requires a final cap of
+    // gas_used / 5; both rules need a non-negative signed integer at the
+    // end and a possibly-negative one mid-execution.
+    long long          refund_counter = 0;
     unsigned int       pc = 0;
     unsigned int       mem_size = 0;
     const unsigned long long gas_start = gas;
@@ -827,6 +835,17 @@ __global__ void evm_execute_kernel(
     unsigned int  orig_count = 0;
     for (unsigned int i = 0; i < MAX_STORAGE_PER_TX; ++i) orig_storage[i].valid = false;
 
+    // EIP-3529 (London): refund cap = gas_used / 5. Apply to the running
+    // counter at every exit point so the GPU result matches CPU evmone.
+    auto compute_refund = [&](unsigned long long gas_used) -> unsigned long long
+    {
+        long long rc = refund_counter;
+        if (rc < 0) rc = 0;
+        unsigned long long capped = (unsigned long long)rc;
+        const unsigned long long cap = gas_used / 5ULL;
+        return (capped < cap) ? capped : cap;
+    };
+
     #define EMIT(st, gu, gr, os) do { \
         out.status     = (st); \
         out.gas_used   = (gu); \
@@ -834,11 +853,11 @@ __global__ void evm_execute_kernel(
         out.output_size = (os); \
         return; \
     } while (0)
-    #define OOG()  EMIT(3, gas_start, refund_counter, 0)
-    #define ERR()  EMIT(4, gas_start - gas, refund_counter, 0)
+    #define OOG()  EMIT(3, gas_start, 0ULL, 0)
+    #define ERR()  EMIT(4, gas_start - gas, 0ULL, 0)
     // INVALID-style: consume all gas. Used for malformed bytecode that the
     // EVM treats like the explicit 0xFE INVALID opcode.
-    #define ERRA() EMIT(4, gas_start, refund_counter, 0)
+    #define ERRA() EMIT(4, gas_start, 0ULL, 0)
 
     while (pc < code_size)
     {
@@ -847,7 +866,7 @@ __global__ void evm_execute_kernel(
         switch (op)
         {
         case 0x00: // STOP
-            EMIT(0, gas_start - gas, refund_counter, 0);
+            EMIT(0, gas_start - gas, compute_refund(gas_start - gas), 0);
 
         case 0x01: { // ADD
             if (gas < GAS_VERYLOW) OOG(); gas -= GAS_VERYLOW;
@@ -1617,7 +1636,9 @@ __global__ void evm_execute_kernel(
             if (!expand_mem_range(mem, mem_size, gas, off, sz)) OOG();
             unsigned int csz = (sz > MAX_OUTPUT_PER_TX) ? MAX_OUTPUT_PER_TX : sz;
             for (unsigned int i = 0; i < csz; ++i) output[i] = mem[off + i];
-            EMIT(1, gas_start - gas, refund_counter, csz);
+            // EIP-3529 cap is applied via compute_refund(); REVERT does
+            // NOT reset the refund (matches EVM spec) but we still cap.
+            EMIT(1, gas_start - gas, compute_refund(gas_start - gas), csz);
         }
         case 0xfd: { // REVERT
             if (sp < 2) ERR();
@@ -1631,15 +1652,16 @@ __global__ void evm_execute_kernel(
             if (!expand_mem_range(mem, mem_size, gas, off, sz)) OOG();
             unsigned int csz = (sz > MAX_OUTPUT_PER_TX) ? MAX_OUTPUT_PER_TX : sz;
             for (unsigned int i = 0; i < csz; ++i) output[i] = mem[off + i];
-            EMIT(2, gas_start - gas, refund_counter, csz);
+            // REVERT discards the refund counter per EVM spec.
+            EMIT(2, gas_start - gas, 0ULL, csz);
         }
-        case 0xfe: // INVALID — consume all gas
-            EMIT(4, gas_start, refund_counter, 0);
+        case 0xfe: // INVALID — consume all gas, drop refund.
+            EMIT(4, gas_start, 0ULL, 0);
 
         // CREATE / CALL / CALLCODE / DELEGATECALL / CREATE2 / STATICCALL / SELFDESTRUCT
         case 0xf0: case 0xf1: case 0xf2: case 0xf4:
         case 0xf5: case 0xfa: case 0xff:
-            EMIT(5, gas_start - gas, refund_counter, 0);
+            EMIT(5, gas_start - gas, compute_refund(gas_start - gas), 0);
 
         default: break;
         } // end switch
@@ -1669,7 +1691,8 @@ __global__ void evm_execute_kernel(
         ERRA();
     }
 
-    EMIT(0, gas_start - gas, refund_counter, 0);
+    // Implicit STOP at end of code: same accounting as 0x00.
+    EMIT(0, gas_start - gas, compute_refund(gas_start - gas), 0);
 
     #undef EMIT
     #undef OOG
