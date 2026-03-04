@@ -833,7 +833,10 @@ __global__ void evm_execute_kernel(
         return; \
     } while (0)
     #define OOG()  EMIT(3, gas_start, refund_counter, 0)
-    #define ERR()  EMIT(4, gas_start - gas, refund_counter, 0)
+    // Exceptional halt (stack underflow, invalid jump, invalid opcode, etc.):
+    // Yellow Paper / evmone semantics consume ALL gas. Reporting partial gas
+    // (gas_start - gas) would diverge from CPU evmone and break consensus.
+    #define ERR()  EMIT(4, gas_start, refund_counter, 0)
     // INVALID-style: consume all gas. Used for malformed bytecode that the
     // EVM treats like the explicit 0xFE INVALID opcode.
     #define ERRA() EMIT(4, gas_start, refund_counter, 0)
@@ -1370,6 +1373,12 @@ __global__ void evm_execute_kernel(
                     break;
                 }
             }
+            // Cap check before any state mutation: appending a new slot when
+            // the per-tx buffer is full would silently corrupt state. Signal
+            // INVALID-style (status=Error, all gas consumed). With a host the
+            // dispatcher routes this tx to evmone CPU (which has no cap);
+            // without one the Error is honest — the GPU can't process this tx.
+            if (!found && stor_count >= MAX_STORAGE_PER_TX) ERRA();
             original_value_record(orig_storage, orig_count, slot, current);
             uint256 original = u256_zero();
             original_value_lookup(orig_storage, orig_count, slot, original);
@@ -1386,7 +1395,7 @@ __global__ void evm_execute_kernel(
                     }
                 }
             }
-            else if (stor_count < MAX_STORAGE_PER_TX)
+            else
             {
                 storage[stor_count].key = slot;
                 storage[stor_count].value = val;
