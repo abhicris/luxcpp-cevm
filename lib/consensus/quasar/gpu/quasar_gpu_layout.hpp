@@ -113,7 +113,8 @@ struct alignas(16) VerifiedTx {
     uint64_t gas_limit;
     uint32_t origin_lo;
     uint32_t origin_hi;
-    uint64_t _pad0;
+    uint32_t blob_offset;     ///< offset into code_buf (host-shared)
+    uint32_t blob_size;       ///< bytes of EVM bytecode
 };
 static_assert(sizeof(VerifiedTx) == 32, "VerifiedTx layout drift");
 

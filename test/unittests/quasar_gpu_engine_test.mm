@@ -418,6 +418,117 @@ void test_quasar_quorum_round_trip()
     PASS("quasar_quorum_round_trip");
 }
 
+// =============================================================================
+// v0.39 — real EVM bytecode interpreter on GPU (drain_exec fiber VM).
+//
+// Tests run actual EVM bytecode through the wave-tick scheduler. The host
+// pushes a HostTxBlob carrying the bytecode in `bytes`, with needs_exec=1
+// to force the Block-STM lane (Crypto → Exec → Validate → Commit). The
+// interpreter reads the bytecode from the GPU code_buf at fiber boot,
+// runs it to STOP/RETURN/REVERT/INVALID, and emits an ExecResult.
+// =============================================================================
+
+// 9. Pure arithmetic — `PUSH1 1; PUSH1 2; ADD; STOP` — must commit.
+void test_evm_fiber_arithmetic()
+{
+    auto e = QuasarGPUEngine::create();
+    auto h = e->begin_round(make_desc(40));
+
+    HostTxBlob t = make_tx(0xA0001, 0);
+    t.needs_exec = true;
+    // PUSH1 0x01 PUSH1 0x02 ADD STOP
+    t.bytes = {0x60, 0x01, 0x60, 0x02, 0x01, 0x00};
+    e->push_txs(h, std::span<const HostTxBlob>{&t, 1});
+    e->request_close(h);
+    auto r = e->run_until_done(h, 32);
+
+    EXPECT("evm_arith.finalized", r.status == 1u);
+    EXPECT("evm_arith.tx_count",  r.tx_count == 1u);
+    // Gas: PUSH1 (3) + PUSH1 (3) + ADD (3) + STOP (3) = 12; floor 21000.
+    EXPECT("evm_arith.gas_floor", r.gas_used() >= 21000u);
+    EXPECT("evm_arith.no_repair", r.repair_count == 0u);
+    e->end_round(h);
+    PASS("evm_fiber_arithmetic");
+}
+
+// 10. Storage with cold-miss suspend → host page → resume. Two txs hit
+//     the same key: first cold, second hot.
+void test_evm_fiber_storage()
+{
+    auto e = QuasarGPUEngine::create();
+    auto h = e->begin_round(make_desc(41));
+
+    // Program: PUSH1 0; SLOAD; PUSH1 1; ADD; PUSH1 0; SSTORE; STOP
+    // = 60 00 54 60 01 01 60 00 55 00
+    std::vector<uint8_t> code = {0x60, 0x00, 0x54, 0x60, 0x01, 0x01,
+                                  0x60, 0x00, 0x55, 0x00};
+
+    HostTxBlob t1 = make_tx(0xB0001, 0);
+    t1.needs_exec = true;
+    t1.bytes = code;
+    HostTxBlob t2 = make_tx(0xB0002, 1);
+    t2.needs_exec = true;
+    t2.bytes = code;
+    std::vector<HostTxBlob> txs = {t1, t2};
+    e->push_txs(h, txs);
+
+    e->request_close(h);
+
+    QuasarRoundResult r{};
+    size_t serviced = 0;
+    for (int epoch = 0; epoch < 64; ++epoch) {
+        r = e->run_epoch(h);
+        auto reqs = e->poll_state_requests(h);
+        if (!reqs.empty()) {
+            std::vector<HostStatePage> pages;
+            pages.reserve(reqs.size());
+            for (const auto& q : reqs) {
+                HostStatePage p{};
+                p.tx_index = q.tx_index;
+                p.key_type = q.key_type;
+                p.status = 0;
+                p.key_lo = q.key_lo;
+                p.key_hi = q.key_hi;
+                p.data.assign({0xCA, 0xFE});
+                pages.push_back(std::move(p));
+            }
+            e->push_state_pages(h, pages);
+            serviced += pages.size();
+        }
+        if (r.status != 0u) break;
+    }
+
+    EXPECT("evm_store.finalized", r.status == 1u);
+    EXPECT("evm_store.tx_count",  r.tx_count == 2u);
+    // SLOAD-on-empty must have produced at least one suspend, and the
+    // host StateResp path must have fired at least once.
+    EXPECT("evm_store.suspended", r.fibers_suspended >= 1u);
+    EXPECT("evm_store.serviced",  serviced >= 1);
+    e->end_round(h);
+    PASS("evm_fiber_storage");
+}
+
+// 11. Revert path — `PUSH1 0; PUSH1 0; REVERT` — fiber commits with
+//     status=Revert. Block-STM still drains the tx through validate.
+void test_evm_fiber_revert()
+{
+    auto e = QuasarGPUEngine::create();
+    auto h = e->begin_round(make_desc(42));
+
+    HostTxBlob t = make_tx(0xC0001, 0);
+    t.needs_exec = true;
+    // PUSH1 0 PUSH1 0 REVERT
+    t.bytes = {0x60, 0x00, 0x60, 0x00, 0xfd};
+    e->push_txs(h, std::span<const HostTxBlob>{&t, 1});
+    e->request_close(h);
+    auto r = e->run_until_done(h, 32);
+
+    EXPECT("evm_revert.finalized", r.status == 1u);
+    EXPECT("evm_revert.tx_count",  r.tx_count == 1u);
+    e->end_round(h);
+    PASS("evm_fiber_revert");
+}
+
 }  // namespace
 
 int main(int /*argc*/, char** /*argv*/)
@@ -436,6 +547,9 @@ int main(int /*argc*/, char** /*argv*/)
         test_block_stm_independent_txs();
         test_block_stm_conflict_repair();
         test_quasar_quorum_round_trip();
+        test_evm_fiber_arithmetic();
+        test_evm_fiber_storage();
+        test_evm_fiber_revert();
         std::printf("[quasar_gpu_engine_test] passed=%d failed=%d\n",
                     g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;

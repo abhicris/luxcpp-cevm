@@ -29,6 +29,7 @@ constexpr uint32_t kFiberStackDepth     = 64u;
 constexpr uint32_t kFiberMemoryBytes    = 1024u;
 constexpr uint32_t kDefaultMvccSlots    = 8192u;
 constexpr uint32_t kMaxFibers           = 4096u;
+constexpr uint64_t kCodeBufBytes        = 1u << 20;   // 1 MB EVM bytecode arena
 
 // Per-ring item sizes — MUST match quasar_gpu_layout.hpp / quasar_wave.metal.
 constexpr uint32_t kItemSizes[] = {
@@ -62,9 +63,14 @@ struct alignas(16) FiberSlot {
     uint32_t pending_key_lo_hi;
     uint32_t pending_key_hi_lo;
     uint32_t pending_key_hi_hi;
-    uint32_t _pad0;
+    uint32_t msize;
+    uint32_t blob_offset;
+    uint32_t blob_size;
+    uint32_t origin_lo;
+    uint32_t origin_hi;
+    uint64_t gas_limit;
     RWSetEntry rw[kMaxRWSetPerTx];
-    uint64_t  stack[kFiberStackDepth];
+    uint64_t  stack[kFiberStackDepth * 4u];   ///< 256-bit values (4 limbs each)
     uint8_t   memory[kFiberMemoryBytes];
 };
 
@@ -125,6 +131,7 @@ struct Round {
     id<MTLBuffer> dag_buf        = nil;
     id<MTLBuffer> fibers_buf     = nil;
     id<MTLBuffer> mvcc_count_buf = nil;
+    id<MTLBuffer> code_buf       = nil;   ///< EVM bytecode arena (host-shared)
 };
 
 class QuasarGPUEngineImpl final : public QuasarGPUEngine {
@@ -154,6 +161,7 @@ public:
         round_.desc = desc;
         round_.desc.wave_tick_index = 0;
         round_.desc.closing_flag = 0;
+        code_used_ = 0;
 
         std::vector<uint64_t> per_service_offset(kNumServices, 0);
         uint64_t arena_bytes = 0;
@@ -171,10 +179,12 @@ public:
         round_.dag_buf        = [device_ newBufferWithLength:sizeof(DagNodeHost) * kMaxFibers     options:MTLResourceStorageModeShared];
         round_.fibers_buf     = [device_ newBufferWithLength:sizeof(FiberSlot) * kMaxFibers       options:MTLResourceStorageModeShared];
         round_.mvcc_count_buf = [device_ newBufferWithLength:sizeof(uint32_t)                     options:MTLResourceStorageModeShared];
+        round_.code_buf       = [device_ newBufferWithLength:kCodeBufBytes                        options:MTLResourceStorageModeShared];
 
         if (!round_.desc_buf || !round_.result_buf || !round_.hdrs_buf
             || !round_.items_buf || !round_.tx_index_buf || !round_.mvcc_buf
-            || !round_.dag_buf  || !round_.fibers_buf || !round_.mvcc_count_buf)
+            || !round_.dag_buf  || !round_.fibers_buf || !round_.mvcc_count_buf
+            || !round_.code_buf)
             return QuasarRoundHandle{0};
 
         std::memcpy([round_.desc_buf contents], &round_.desc, sizeof(QuasarRoundDescriptor));
@@ -183,6 +193,7 @@ public:
         std::memset([round_.mvcc_buf contents], 0, sizeof(MvccSlot) * kDefaultMvccSlots);
         std::memset([round_.dag_buf contents], 0, sizeof(DagNodeHost) * kMaxFibers);
         std::memset([round_.fibers_buf contents], 0, sizeof(FiberSlot) * kMaxFibers);
+        std::memset([round_.code_buf contents], 0, kCodeBufBytes);
         *static_cast<uint32_t*>([round_.tx_index_buf contents]) = 0;
         *static_cast<uint32_t*>([round_.mvcc_count_buf contents]) = kDefaultMvccSlots;
 
@@ -219,15 +230,19 @@ public:
         RingHeader& ingress = hdrs[static_cast<uint32_t>(ServiceId::Ingress)];
         auto* items = reinterpret_cast<IngressTx*>(
             static_cast<uint8_t*>([round_.items_buf contents]) + ingress.items_ofs);
+        auto* code  = static_cast<uint8_t*>([round_.code_buf contents]);
 
         for (const auto& tx : txs) {
             uint32_t head = ingress.head;
             uint32_t tail = ingress.tail;
             if (tail - head >= ingress.capacity) break;
 
+            const size_t need = tx.bytes.size();
+            if (code_used_ + need > kCodeBufBytes) break;  // out of code arena
+
             IngressTx in{};
-            in.blob_offset = static_cast<uint32_t>(blob_arena_.size());
-            in.blob_size   = static_cast<uint32_t>(tx.bytes.size());
+            in.blob_offset = static_cast<uint32_t>(code_used_);
+            in.blob_size   = static_cast<uint32_t>(need);
             in.gas_limit   = tx.gas_limit;
             in.nonce       = tx.nonce;
             uint32_t origin_lo = static_cast<uint32_t>(tx.origin & 0xFFFFFFFFu);
@@ -239,7 +254,8 @@ public:
             if (tx.needs_exec)  origin_hi |= 0x40000000u;
             in.origin_lo = origin_lo;
             in.origin_hi = origin_hi;
-            blob_arena_.insert(blob_arena_.end(), tx.bytes.begin(), tx.bytes.end());
+            if (need > 0) std::memcpy(code + code_used_, tx.bytes.data(), need);
+            code_used_ += need;
 
             items[tail & ingress.mask] = in;
             std::atomic_thread_fence(std::memory_order_release);
@@ -390,6 +406,7 @@ public:
             [enc setBuffer:round_.dag_buf        offset:0 atIndex:6];
             [enc setBuffer:round_.fibers_buf     offset:0 atIndex:7];
             [enc setBuffer:round_.mvcc_count_buf offset:0 atIndex:8];
+            [enc setBuffer:round_.code_buf       offset:0 atIndex:9];
 
             [enc dispatchThreadgroups:MTLSizeMake(kNumServices, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -427,7 +444,7 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         if (!check_handle(h)) return;
         round_ = Round{};
-        blob_arena_.clear();
+        code_used_ = 0;
     }
 
     RingStats ring_stats(QuasarRoundHandle h, ServiceId s) const override {
@@ -463,7 +480,7 @@ private:
     mutable std::mutex   mu_;
     Round                round_;
     uint64_t             next_handle_ = 0;
-    std::vector<uint8_t> blob_arena_;
+    uint64_t             code_used_ = 0;   ///< bytes occupied in code_buf
 };
 
 }  // namespace
