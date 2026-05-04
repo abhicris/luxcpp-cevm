@@ -158,8 +158,6 @@ public:
     virtual std::vector<TxResult> execute(std::span<const HostTransaction> txs,
                                           const BlockContext& ctx) = 0;
 
-    virtual std::vector<TxResult> execute_v2(std::span<const HostTransaction> txs) = 0;
-
     /// Asynchronous execute. Enqueues the kernel on the GPU and returns a
     /// future immediately so the caller can interleave host work (preparing
     /// the next batch, building results from the previous batch, etc.) with
@@ -177,8 +175,6 @@ public:
     /// Convenience overload with an empty BlockContext.
     virtual std::unique_ptr<TxResultFuture> execute_async(
         std::span<const HostTransaction> txs) = 0;
-
-    virtual bool has_v2() const = 0;
 
     virtual const char* device_name() const = 0;
 

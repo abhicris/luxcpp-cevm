@@ -495,7 +495,6 @@ target_link_libraries(evm-bench-kernel PRIVATE evm-kernel)
 if(APPLE)
     add_library(evm-kernel-metal STATIC
         gpu/kernel/evm_kernel_host.mm
-        gpu/kernel/v3_persistent_host.mm
         ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_gpu_engine.mm
         ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_gpu_runtime.cpp
         # v0.46.1 — substrate-threshold gate dispatches small N to the CPU
@@ -586,22 +585,6 @@ if(APPLE)
         "-framework Metal" "-framework Foundation"
     )
     target_include_directories(metal-host-test PRIVATE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
-        $<BUILD_INTERFACE:${include_dir}>
-    )
-
-    # V3 wave-dispatch runner tests (drain, backpressure, shutdown,
-    # counter monotonicity, empty-wave). Same bare-Apple pattern as
-    # metal-host-test — no GoogleTest dep.
-    add_executable(v3-persistent-test
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../test/unittests/v3_persistent_test.mm)
-    target_compile_features(v3-persistent-test PRIVATE cxx_std_20)
-    target_link_libraries(v3-persistent-test PRIVATE
-        evm-kernel-metal evm-kernel evm evmc::evmc intx::intx
-        "-framework Metal" "-framework Foundation"
-    )
-    target_include_directories(v3-persistent-test PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
         $<BUILD_INTERFACE:${include_dir}>
@@ -1039,11 +1022,9 @@ target_include_directories(evm-host-bridge PUBLIC
     $<BUILD_INTERFACE:${include_dir}>
 )
 if(APPLE)
-    target_sources(evm-host-bridge PRIVATE gpu/host/frame_metal.mm)
+    # LP-108: frame_metal.mm carried "leaf-pure frames only" CALL/CREATE
+    # placeholder; archived. evm-host-bridge links the v1 kernel host directly.
     target_link_libraries(evm-host-bridge PUBLIC evm-kernel-metal)
-endif()
-if(CEVM_CUDA)
-    target_sources(evm-cuda PRIVATE gpu/host/frame_cuda.cu)
 endif()
 
 # Self-contained host bridge unit-test executable. Uses the GoogleTest already

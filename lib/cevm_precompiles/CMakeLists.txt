@@ -36,7 +36,8 @@ add_library(cevm_bls_kzg_canonical_cpu STATIC
     ${_LUX_CRYPTO_DIR}/bls/cpp/bls.cpp
     ${_LUX_CRYPTO_DIR}/bls/cpp/bls_pairing.cpp
     ${_LUX_CRYPTO_DIR}/kzg/c-abi/c_kzg.cpp
-    ${_LUX_CRYPTO_DIR}/kzg/cpp/kzg.cpp
+    # LP-108: kzg.cpp was renamed to kzg_blob.cpp; pin the canonical name.
+    ${_LUX_CRYPTO_DIR}/kzg/cpp/kzg_blob.cpp
 )
 target_compile_features(cevm_bls_kzg_canonical_cpu PUBLIC cxx_std_20)
 target_include_directories(cevm_bls_kzg_canonical_cpu

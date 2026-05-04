@@ -651,14 +651,11 @@ static BlockResult run_metal(const Config& config,
             auto host_txs = to_host_transactions(txs, config);
             const auto kctx = to_kernel_block_ctx(config.block_context);
             auto t0 = std::chrono::high_resolution_clock::now();
-            // V2 path drives the V2 kernel which still reads the bound
-            // BlockContext buffer directly; call it with the empty-ctx
-            // overload there. V1 path reads ctx through the same buffer
-            // binding — pass it through so CHAINID, TIMESTAMP, etc. are
-            // honoured on the GPU.
-            auto results = engine->has_v2()
-                ? engine->execute_v2(host_txs)
-                : engine->execute(host_txs, kctx);
+            // LP-108: removed the V2/V1 fork. V2 always wrote
+            // status=NEEDS_V1_RETRY and the host re-ran V1, so the V2
+            // kernel was a buffer-zero parallelization of nothing.
+            // V1 is the canonical EVM-on-Metal path.
+            auto results = engine->execute(host_txs, kctx);
             auto t1 = std::chrono::high_resolution_clock::now();
 
             BlockResult br;

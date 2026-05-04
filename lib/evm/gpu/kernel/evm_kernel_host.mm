@@ -234,12 +234,10 @@ public:
     EvmKernelHostMetal(id<MTLDevice> device,
                        id<MTLCommandQueue> queue,
                        id<MTLComputePipelineState> pipeline_v1,
-                       id<MTLComputePipelineState> pipeline_v2,
                        NSString* name)
         : device_(device)
         , queue_(queue)
         , pipeline_v1_(pipeline_v1)
-        , pipeline_v2_(pipeline_v2)
         , device_name_str_([name UTF8String])
     {}
 
@@ -261,47 +259,6 @@ public:
         return fut->await();
     }
 
-    std::vector<TxResult> execute_v2(std::span<const HostTransaction> txs) override
-    {
-        BlockContext ctx{};
-        // V2 fast-path (v0.47.2 SIMD fan-out):
-        //   1. Dispatch V2 kernel: 32 threads/tx threadgroup. The 32 lanes
-        //      cooperatively zero the per-tx mem/storage/transient/log
-        //      buffers (work the host previously did via std::memset).
-        //      Lane 0 sets status=255 as the V1-retry sentinel.
-        //   2. await V2 and DROP the future to release exec_mutex_ before
-        //      enqueuing V1. The future's unique_lock<std::mutex> holds
-        //      the cache lock for the future's lifetime; V1 enqueue would
-        //      deadlock against the still-held lock if the V2 future were
-        //      alive at the second enqueue point.
-        //   3. Dispatch V1 with skip_host_memset=true since V2 already
-        //      zeroed the GPU buffers. V1 reads/writes them as before.
-        //   4. Return V1 results — byte-identical to a stand-alone V1 run
-        //      because the buffer state at V1 entry is the same (all zeros).
-        //
-        // Speedup: the 4 host memsets (~128 MB at num_txs=2000) move from
-        // CPU to GPU lanes, freeing the host thread to overlap with the GPU
-        // dispatch. On Apple Silicon integrated GPUs the saved CPU time
-        // dominates the V2 kernel's added ~hundreds of µs dispatch.
-        if (!pipeline_v2_) {
-            auto fut = enqueue(txs, ctx, pipeline_v1_);
-            return fut->await();
-        }
-        // Scope the V2 future so it is destroyed (releasing exec_mutex_)
-        // before the V1 enqueue acquires the same mutex.
-        {
-            auto fut_v2 = enqueue(txs, ctx, pipeline_v2_, /*v2_simd=*/true,
-                                  /*skip_host_memset=*/false);
-            (void)fut_v2->await();
-        }
-        // V1 retry: skip the host memset (V2 already zeroed the GPU
-        // buffers). The shared MTLBuffer cache means V1 sees the same
-        // physical buffers V2 just wrote.
-        auto fut_v1 = enqueue(txs, ctx, pipeline_v1_, /*v2_simd=*/false,
-                              /*skip_host_memset=*/true);
-        return fut_v1->await();
-    }
-
     std::unique_ptr<TxResultFuture> execute_async(
         std::span<const HostTransaction> txs,
         const BlockContext& ctx) override
@@ -316,16 +273,14 @@ public:
         return enqueue(txs, ctx, pipeline_v1_);
     }
 
-    bool has_v2() const override { return pipeline_v2_ != nil; }
-
 private:
     // Cached MTLBuffers reused across execute() calls. Each entry holds the
     // current allocation; we grow on demand and never shrink. Eliminates
     // 13× newBufferWithBytes/Length allocations per call (~2-3ms on M1 Max).
     //
-    // THREAD SAFETY: the cache is mutated under exec_mutex_. Concurrent calls
-    // to execute()/execute_v2() on the same instance serialize through the
-    // mutex. Different EvmKernelHost instances are independent.
+    // THREAD SAFETY: the cache is mutated under exec_mutex_. Concurrent
+    // execute() calls on the same instance serialize through the mutex.
+    // Different EvmKernelHost instances are independent.
     struct CachedBuf
     {
         id<MTLBuffer> buf = nil;
@@ -477,18 +432,9 @@ private:
     /// exec_mutex_ is taken inside this function and moved into the
     /// returned future — released only when the future is destroyed (which
     /// the future delays until the GPU completion handler has fired).
-    /// `v2_simd` selects the V2 32-threads/tx dispatch shape (32-lane
-    /// threadgroups, one per tx); default false uses the V1 1-thread/tx
-    /// shape.
-    /// `skip_host_memset` skips the per-batch host memset of mem/storage/
-    /// transient/log/counter buffers — the caller guarantees those buffers
-    /// were zeroed by a prior on-queue dispatch (V2 fan-out kernel) whose
-    /// device-memory writes precede this dispatch in command-buffer order.
     std::unique_ptr<TxResultFuture> enqueue(std::span<const HostTransaction> txs,
                                             const BlockContext& ctx,
-                                            id<MTLComputePipelineState> pipeline,
-                                            bool v2_simd = false,
-                                            bool skip_host_memset = false)
+                                            id<MTLComputePipelineState> pipeline)
     {
         if (txs.empty())
         {
@@ -646,24 +592,13 @@ private:
         // beyond the kernel's high-water mark retain prior-call content;
         // without this scrub a LOG referencing offsets past the mark could
         // surface stale tx data.
-        //
-        // V2 fast-path (skip_host_memset=true): the V2 kernel that was
-        // dispatched and awaited just before this V1 retry has already
-        // zeroed all 4 large buffers + the 3 counter buffers using all
-        // 32 lanes per tx. Skipping the host memset moves ~128 MB of work
-        // (at num_txs=2000) off the CPU and onto GPU SIMD lanes. The shared
-        // MTLBuffer cache guarantees V1 reads from the same physical buffers
-        // V2 just wrote.
-        if (!skip_host_memset) {
-            std::memset([buf_stor_cnt contents],  0, stor_cnt_size);
-            std::memset([buf_trans_cnt contents], 0, trans_cnt_size);
-            std::memset([buf_log_cnt contents],   0, log_cnt_size);
-
-            std::memset([buf_mem contents],     0, mem_size);
-            std::memset([buf_storage contents], 0, stor_size);
-            std::memset([buf_trans contents],   0, trans_size);
-            std::memset([buf_logs contents],    0, log_size);
-        }
+        std::memset([buf_stor_cnt contents],  0, stor_cnt_size);
+        std::memset([buf_trans_cnt contents], 0, trans_cnt_size);
+        std::memset([buf_log_cnt contents],   0, log_cnt_size);
+        std::memset([buf_mem contents],     0, mem_size);
+        std::memset([buf_storage contents], 0, stor_size);
+        std::memset([buf_trans contents],   0, trans_size);
+        std::memset([buf_logs contents],    0, log_size);
 
         id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -683,21 +618,11 @@ private:
         [enc setBuffer:buf_log_cnt   offset:0 atIndex:11];
         [enc setBuffer:buf_ctx       offset:0 atIndex:12];
 
-        // V1: grid = num_txs threads, threadgroup sized to pipeline's max.
-        // V2: grid = num_txs * 32 threads, threadgroup = 32 (one tx per
-        //     SIMD lane group; lane 0 leads, lanes 1..31 idle on barrier).
-        MTLSize grid;
-        MTLSize group;
-        if (v2_simd) {
-            const NSUInteger lanes = 32;
-            grid  = MTLSizeMake(num_txs * lanes, 1, 1);
-            group = MTLSizeMake(lanes, 1, 1);
-        } else {
-            NSUInteger tpg = pipeline.maxTotalThreadsPerThreadgroup;
-            if (tpg > num_txs) tpg = num_txs;
-            grid  = MTLSizeMake(num_txs, 1, 1);
-            group = MTLSizeMake(tpg, 1, 1);
-        }
+        // grid = num_txs threads, threadgroup sized to pipeline's max.
+        NSUInteger tpg = pipeline.maxTotalThreadsPerThreadgroup;
+        if (tpg > num_txs) tpg = num_txs;
+        MTLSize grid  = MTLSizeMake(num_txs, 1, 1);
+        MTLSize group = MTLSizeMake(tpg, 1, 1);
         [enc dispatchThreads:grid threadsPerThreadgroup:group];
 
         [enc endEncoding];
@@ -812,7 +737,6 @@ private:
     id<MTLDevice> device_;
     id<MTLCommandQueue> queue_;
     id<MTLComputePipelineState> pipeline_v1_;
-    id<MTLComputePipelineState> pipeline_v2_;
     std::string device_name_str_;
 };
 
@@ -872,22 +796,6 @@ static id<MTLLibrary> load_evm_library(id<MTLDevice> device)
     return compile_metal_source(device, "evm_kernel.metal");
 }
 
-static id<MTLLibrary> load_evm_v2_library(id<MTLDevice> device)
-{
-    NSError* error = nil;
-
-    NSBundle* bundle = [NSBundle mainBundle];
-    NSString* libPath = [bundle pathForResource:@"evm_kernel_v2" ofType:@"metallib"];
-    if (libPath)
-    {
-        NSURL* url = [NSURL fileURLWithPath:libPath];
-        id<MTLLibrary> lib = [device newLibraryWithURL:url error:&error];
-        if (lib) return lib;
-    }
-
-    return compile_metal_source(device, "evm_kernel_v2.metal");
-}
-
 std::unique_ptr<EvmKernelHost> EvmKernelHost::create()
 {
     @autoreleasepool
@@ -914,17 +822,8 @@ std::unique_ptr<EvmKernelHost> EvmKernelHost::create()
         if (!pipeline_v1)
             return nullptr;
 
-        id<MTLComputePipelineState> pipeline_v2 = nil;
-        id<MTLLibrary> lib_v2 = load_evm_v2_library(device);
-        if (lib_v2) {
-            id<MTLFunction> func_v2 = [lib_v2 newFunctionWithName:@"evm_execute_v2"];
-            if (func_v2) {
-                pipeline_v2 = [device newComputePipelineStateWithFunction:func_v2 error:&error];
-            }
-        }
-
         return std::make_unique<EvmKernelHostMetal>(
-            device, queue, pipeline_v1, pipeline_v2, [device name]);
+            device, queue, pipeline_v1, [device name]);
     }
 }
 
