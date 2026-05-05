@@ -211,6 +211,64 @@ CGpuBlockResultV2 gpu_execute_block_v3(
     return cresult;
 }
 
+CGpuBlockResultV2 gpu_execute_block_v4(
+    const CGpuTx*           txs,
+    uint32_t                num_txs,
+    uint8_t                 backend,
+    uint32_t                num_threads,
+    uint8_t                 revision,
+    const CBlockContext*    block_ctx,
+    const CGpuStateAccount* accounts,
+    uint32_t                n_accounts,
+    const uint8_t*          code_blob,
+    uint32_t                code_blob_size
+) {
+    CGpuBlockResultV2 cresult;
+    std::memset(&cresult, 0, sizeof(cresult));
+    cresult.abi_version = EVM_GPU_ABI_VERSION;
+
+    auto evm_txs = collect_txs(txs, num_txs);
+
+    evm::gpu::Config config;
+    config.backend = static_cast<evm::gpu::Backend>(backend);
+    config.num_threads = num_threads;
+    config.enable_state_trie_gpu = true;
+    config.revision = static_cast<evmc_revision>(revision);
+
+    if (block_ctx != nullptr) {
+        static_assert(sizeof(evm::gpu::BlockContext) == sizeof(CBlockContext),
+            "evm::gpu::BlockContext and CBlockContext must stay layout-compatible");
+        std::memcpy(&config.block_context, block_ctx, sizeof(CBlockContext));
+    }
+
+    // Pack the state snapshot. Each account references a slice of the flat
+    // code_blob buffer via (code_off, code_size). Out-of-range slices are
+    // treated as EOA (empty code) — the caller's responsibility to keep the
+    // blob and offsets consistent.
+    if (accounts != nullptr && n_accounts > 0) {
+        config.state_snapshot.accounts.reserve(n_accounts);
+        for (uint32_t i = 0; i < n_accounts; ++i) {
+            evm::gpu::StateAccount a;
+            std::memcpy(a.address, accounts[i].address, 20);
+            a.nonce = accounts[i].nonce;
+            for (int j = 0; j < 4; ++j) a.balance[j] = accounts[i].balance[j];
+            std::memcpy(a.code_hash,    accounts[i].code_hash,    32);
+            std::memcpy(a.storage_root, accounts[i].storage_root, 32);
+            const uint32_t off  = accounts[i].code_off;
+            const uint32_t size = accounts[i].code_size;
+            if (size > 0 && code_blob != nullptr &&
+                static_cast<uint64_t>(off) + size <= code_blob_size) {
+                a.code.assign(code_blob + off, code_blob + off + size);
+            }
+            config.state_snapshot.accounts.push_back(std::move(a));
+        }
+    }
+
+    evm::gpu::BlockResult result = evm::gpu::execute_block(config, evm_txs, nullptr);
+    pack_v2_result(result, num_txs, /*surface_kernel_status=*/true, cresult);
+    return cresult;
+}
+
 void gpu_free_result(CGpuBlockResult* result) {
     if (result == nullptr) return;
     if (result->gas_used != nullptr) {

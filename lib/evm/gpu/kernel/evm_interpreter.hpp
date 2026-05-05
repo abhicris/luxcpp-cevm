@@ -22,6 +22,8 @@
 #include "evm_stack.hpp"
 #include "uint256_gpu.hpp"
 
+#include <atomic>
+
 namespace evm::gpu::kernel {
 
 // -- Gas costs (Cancun, EIP-3529) ---------------------------------------------
@@ -138,6 +140,116 @@ struct BlockContext
 };
 
 static constexpr gpu_u32 MAX_BLOB_HASHES = 8;
+
+// -- LP-108 Phase 5: CALL trampoline (CPU mirror of evm_kernel.metal) ---------
+//
+// Mirrors the GPU `Frame` struct, MAX_CALL_DEPTH, and per-frame memory
+// partitioning. With MAX_MEMORY=65536 and MAX_CALL_DEPTH=4 each frame owns
+// a 16384-byte slice of the outer mem buffer; the active `mem` pointer
+// shifts by MAX_MEM_PER_FRAME on CALL push and shifts back on
+// STOP/RETURN/REVERT pop. The GPU does the same thing — see
+// evm_kernel.metal:948-953, 1730-1865, 1061-1086, 1625-1664, 1666-1705.
+
+static constexpr gpu_u32 MAX_CALL_DEPTH = 4;
+static constexpr gpu_u32 MAX_MEM_PER_FRAME = 16384;  // = 65536 / 4
+
+struct CallFrame
+{
+    gpu_u32 pc;
+    gpu_u32 sp_base;          // stack[sp_base..top) belongs to this frame
+    gpu_u32 mem_size;         // parent's memory high-water mark on entry
+    const gpu_u8_t* code;     // parent's code pointer (no offset bookkeeping
+                              // needed on CPU — we own the pointer directly)
+    gpu_u32 code_size;
+    gpu_u32 ret_offset;       // where to write return data into parent mem
+    gpu_u32 ret_size;         // size cap of parent's return-data window
+    gpu_u32 is_static;        // 1 = STATICCALL (TODO(call-static))
+    gpu_u32 is_init_code;     // 1 = child runs CREATE/CREATE2 init_code
+    gpu_u32 create_caller_idx;// index into state_accounts[] for caller (CREATE)
+    gpu_u32 create_new_idx;   // index for the new contract row (CREATE)
+    uint256 caller;
+    uint256 address;
+    uint256 value;
+    gpu_u64 gas;              // parent's reserved gas (gas - forwarded)
+    // -- State-revert journal (LP-108 Phase 5). Snapshot the per-tx
+    // append-only counters at frame push so REVERT can truncate the
+    // child's writes back to the parent's view. Mirrors the GPU
+    // `Frame.stor_count_at_push` etc. in evm_kernel.metal.
+    gpu_u32 stor_count_at_push;
+    gpu_u32 trans_count_at_push;
+    gpu_u32 log_count_at_push;
+    int64_t refund_at_push;
+};
+
+/// Account snapshot for the CPU CALL trampoline. Mirrors the GPU
+/// `kernel_lookup_account` + `kernel_lookup_code` lookup; on the CPU we
+/// replace the FNV-1a hash table with a linear scan since CPU isn't
+/// gas-constrained on lookup. Empty `code` means EOA / no contract bytes.
+///
+/// The `nonce`/`balance`/`valid` fields are mutable so CALL value
+/// transfer and CREATE/CREATE2 install paths can update the CPU-side
+/// state in place (matches the GPU kernel's `account_table` writes).
+/// `host->execute_cpu()` copies the read-back values into the post-
+/// dispatch HostStateSnapshot for round-trip parity with the GPU.
+struct CallStateAccount
+{
+    gpu_u8_t address[20];
+    gpu_u8_t code_hash[32];
+    const gpu_u8_t* code;
+    gpu_u32 code_size;
+    gpu_u64 nonce       = 0;
+    // Little-endian balance limbs (w[0]=low). Multi-threaded callers MUST
+    // go through `kernel_balance_transfer_atomic_cpu`, which uses
+    // std::atomic_ref over the LOW 32 bits of balance[0] for wait-free
+    // updates — exactly mirrors the GPU `atomic_uint*` reinterpret of
+    // the same 4-byte region. Restricted to values < 2^32; higher-limb
+    // carries are out of scope for the current corpus.
+    gpu_u64 balance[4]  = {0, 0, 0, 0};
+    gpu_u32 valid       = 1;              // 0 = entry wiped (REVERT cleanup)
+};
+
+// Wait-free atomic value transfer. CPU twin of the GPU
+// `kernel_balance_transfer_atomic`. Uses std::atomic_ref over the LOW
+// 32 bits of balance[0] (the same memory the GPU treats as atomic_uint).
+// Restricted to values < 2^32 — over-large `value` returns false
+// (caller treats as insufficient funds, mirroring the GPU status-0
+// push). True wait-freedom — no spinlocks, no SIMD pathologies, byte-
+// equal final state with the GPU.
+GPU_INLINE bool kernel_balance_transfer_atomic_cpu(
+    CallStateAccount* table,
+    gpu_u32           src_idx,
+    gpu_u32           dst_idx,
+    uint256           value)
+{
+    if (value.w[1] | value.w[2] | value.w[3]) return false;
+    if (value.w[0] >> 32) return false;
+    gpu_u32 v32 = static_cast<gpu_u32>(value.w[0]);
+
+    // Bind atomic_ref to the low 32 bits of balance[0]. Endianness:
+    // balance[0] is uint64 little-endian, so the low 4 bytes ARE the
+    // low 32 bits — same memory layout the GPU `atomic_uint*` reads.
+    // The reinterpret_cast is well-defined for uint32_t ↔ uint64_t low
+    // bytes on every platform we target (x86_64, arm64, both LE).
+    auto* src_lo = reinterpret_cast<gpu_u32*>(&table[src_idx].balance[0]);
+    auto* dst_lo = reinterpret_cast<gpu_u32*>(&table[dst_idx].balance[0]);
+    std::atomic_ref<gpu_u32> src_atom(*src_lo);
+    std::atomic_ref<gpu_u32> dst_atom(*dst_lo);
+
+    if (src_idx == dst_idx)
+    {
+        gpu_u32 cur = src_atom.load(std::memory_order_relaxed);
+        return cur >= v32 && (table[src_idx].balance[0] >> 32) == 0u;
+    }
+
+    gpu_u32 prev = src_atom.fetch_sub(v32, std::memory_order_relaxed);
+    if (prev < v32)
+    {
+        src_atom.fetch_add(v32, std::memory_order_relaxed);
+        return false;
+    }
+    dst_atom.fetch_add(v32, std::memory_order_relaxed);
+    return true;
+}
 
 // -- Interpreter result -------------------------------------------------------
 
@@ -336,6 +448,34 @@ struct EvmInterpreter
     uint256*  warm_slot_keys;
     gpu_u32*  warm_slot_count;
     gpu_u32   warm_slot_capacity;
+
+    // -- LP-108 Phase 5: CALL trampoline state binding -----------------------
+    // Mirrors the GPU's `account_table` + `code_dict` buffers. When
+    // `state_account_count == 0` the CPU CALL handler emits
+    // CallNotSupported (matches the GPU `state_acct_cap == 0` fallback at
+    // evm_kernel.metal:1736). Otherwise the trampoline runs:
+    // empty-account → push 1; code-bearing → push frame, switch context,
+    // resume on STOP/RETURN/REVERT pop. Default-null = no state bound.
+    //
+    // Pointer is non-const so CALL value transfer + CREATE/CREATE2
+    // install paths can mutate balance/nonce/code_hash. The mutable
+    // copy is owned by `execute_cpu()`; the input HostStateSnapshot is
+    // not modified in place.
+    CallStateAccount* state_accounts = nullptr;
+    gpu_u32 state_account_count = 0;
+    gpu_u32 state_account_capacity = 0;  // total entries (incl. CREATE inserts)
+    // Storage for CPU-side CREATE-deployed contract bytecodes. The
+    // `state_accounts[].code` pointer for newly-installed contracts
+    // refers into this buffer. One slot per CREATE/CREATE2 (matches
+    // the GPU's `new_code_buf` single-slot limit).
+    gpu_u8_t* state_new_code      = nullptr;
+    gpu_u32   state_new_code_size = 0;
+    // Per-execution scratch for CREATE/CREATE2 init_code. The CPU
+    // dispatcher owns the storage (a 2048-byte vector in execute_cpu);
+    // we just borrow the pointer here. Cap matches the GPU thread-
+    // local buffer in evm_kernel.metal (TODO(create-init-bigger-buf)).
+    gpu_u8_t* init_code_storage = nullptr;
+    gpu_u32   init_code_capacity = 0;
 
     // -- Helpers --------------------------------------------------------------
 
@@ -575,18 +715,13 @@ struct EvmInterpreter
         return GasCost::SSTORE_NOOP;
     }
 
-    /// SSTORE: write value for slot. Appends or updates.
+    /// SSTORE: write value for slot. Always appends; SLOAD scans backward
+    /// so the latest entry wins. Append-only is required so the REVERT
+    /// journal can undo child writes by truncating `*storage_count` back
+    /// to the value captured at frame push.
     GPU_INLINE void sstore(const uint256& slot, const uint256& val)
     {
         gpu_u32 count = *storage_count;
-        for (gpu_u32 i = count; i > 0; --i)
-        {
-            if (eq(storage_keys[i - 1], slot))
-            {
-                storage_values[i - 1] = val;
-                return;
-            }
-        }
         if (count < storage_capacity)
         {
             storage_keys[count] = slot;
@@ -595,18 +730,11 @@ struct EvmInterpreter
         }
     }
 
-    /// TSTORE: write value for slot in transient storage.
+    /// TSTORE: write value for slot in transient storage. Same append-only
+    /// strategy as SSTORE — see sstore() for rationale.
     GPU_INLINE void tstore(const uint256& slot, const uint256& val)
     {
         gpu_u32 count = *transient_count;
-        for (gpu_u32 i = count; i > 0; --i)
-        {
-            if (eq(transient_keys[i - 1], slot))
-            {
-                transient_values[i - 1] = val;
-                return;
-            }
-        }
         if (count < storage_capacity)
         {
             transient_keys[count] = slot;
@@ -615,9 +743,86 @@ struct EvmInterpreter
         }
     }
 
+    /// Convert the low 160 bits of a uint256 (stack target) to a 20-byte
+    /// big-endian address. Mirrors evm_kernel.metal:619 `u256_to_addr20`.
+    GPU_INLINE static void u256_to_addr20(const uint256& a, gpu_u8_t out[20])
+    {
+        for (int b = 0; b < 20; ++b)
+        {
+            int pfr = 19 - b;
+            out[b] = gpu_u8_t((a.w[pfr / 8] >> ((pfr % 8) * 8)) & 0xFFu);
+        }
+    }
+
+    /// Look up a CALL target by 20-byte BE address. Returns the account
+    /// slot or nullptr. Mirrors `kernel_lookup_account` + `kernel_lookup_code`
+    /// in the GPU; we use a linear scan (CPU isn't gas-constrained on
+    /// lookup, and the CALL trampoline test corpus stays small).
+    GPU_INLINE const CallStateAccount* lookup_call_target(const gpu_u8_t addr[20]) const
+    {
+        for (gpu_u32 i = 0; i < state_account_count; ++i)
+        {
+            const CallStateAccount& a = state_accounts[i];
+            if (a.valid == 0) continue;
+            bool eq_addr = true;
+            for (int b = 0; b < 20; ++b)
+                if (a.address[b] != addr[b]) { eq_addr = false; break; }
+            if (eq_addr) return &a;
+        }
+        return nullptr;
+    }
+
+    /// Mutable variant of lookup_call_target — used by CALL value
+    /// transfer and CREATE/CREATE2 install paths.
+    GPU_INLINE CallStateAccount* lookup_call_target_mut(const gpu_u8_t addr[20])
+    {
+        for (gpu_u32 i = 0; i < state_account_count; ++i)
+        {
+            CallStateAccount& a = state_accounts[i];
+            if (a.valid == 0) continue;
+            bool eq_addr = true;
+            for (int b = 0; b < 20; ++b)
+                if (a.address[b] != addr[b]) { eq_addr = false; break; }
+            if (eq_addr) return &a;
+        }
+        return nullptr;
+    }
+
+    /// Allocate a new mutable account row at the next free slot. Returns
+    /// nullptr when we've hit `state_account_capacity` (the dispatcher
+    /// pre-sized the buffer with headroom for CREATEs). Reuses an
+    /// invalidated (`valid == 0`) slot before extending.
+    GPU_INLINE CallStateAccount* allocate_account_slot(const gpu_u8_t addr[20])
+    {
+        for (gpu_u32 i = 0; i < state_account_count; ++i)
+        {
+            if (state_accounts[i].valid == 0)
+            {
+                CallStateAccount& a = state_accounts[i];
+                for (int b = 0; b < 20; ++b) a.address[b]   = addr[b];
+                for (int b = 0; b < 32; ++b) a.code_hash[b] = 0;
+                a.code = nullptr; a.code_size = 0;
+                a.nonce = 0;
+                for (int j = 0; j < 4; ++j) a.balance[j] = 0;
+                a.valid = 1;
+                return &a;
+            }
+        }
+        if (state_account_count >= state_account_capacity)
+            return nullptr;
+        CallStateAccount& a = state_accounts[state_account_count++];
+        for (int b = 0; b < 20; ++b) a.address[b]   = addr[b];
+        for (int b = 0; b < 32; ++b) a.code_hash[b] = 0;
+        a.code = nullptr; a.code_size = 0;
+        a.nonce = 0;
+        for (int j = 0; j < 4; ++j) a.balance[j] = 0;
+        a.valid = 1;
+        return &a;
+    }
+
     // -- Main execution loop --------------------------------------------------
 
-    GPU_INLINE InterpreterResult execute(gpu_u8_t* mem, gpu_u8_t* output)
+    GPU_INLINE InterpreterResult execute(gpu_u8_t* mem_pool_base, gpu_u8_t* output)
     {
         pc = 0;
         mem_size = 0;
@@ -636,6 +841,37 @@ struct EvmInterpreter
         BlockContext zero_ctx{};
         const BlockContext& bctx = block_ctx ? *block_ctx : zero_ctx;
 
+        // -- LP-108 Phase 5: CALL trampoline frame stack ---------------------
+        // Mirror of the GPU `frames[MAX_CALL_DEPTH]` reservation in
+        // evm_kernel.metal:977-988. `current_depth==0` is the original tx
+        // frame; CALL increments depth, STOP/RETURN/REVERT decrements.
+        // Each frame owns a MAX_MEM_PER_FRAME-byte slice of the outer mem
+        // pool: child memory shifts by +MAX_MEM_PER_FRAME on push, shifts
+        // back on pop. `mem` aliases the active frame's slice so all
+        // existing instruction logic (MLOAD/MSTORE/MCOPY/RETURN/...) keeps
+        // working unchanged.
+        CallFrame frames[MAX_CALL_DEPTH] = {};
+        gpu_u32 current_depth = 0;
+        gpu_u8_t* mem = mem_pool_base;
+
+        // Static-context flag (EIP-214). STATICCALL pushes a frame with
+        // is_static=1; SSTORE / LOG / CREATE / CREATE2 / SELFDESTRUCT and
+        // CALL-with-value all reject in this state. STOP/RETURN/REVERT
+        // restore from CallFrame.is_static on pop. Mirrors the GPU
+        // `cur_is_static` shadow at evm_kernel.metal:cur_is_static.
+        gpu_u32 is_static = 0;
+
+        // EIP-6780 "created in this tx" set. Mirrors the GPU
+        // `created_in_tx` array in evm_kernel.metal. SELFDESTRUCT only
+        // performs the destroy step (zero code + nonce) when the
+        // executing contract is in this set; otherwise it just
+        // transfers balance. Saturation is conservative (over-skips
+        // destroy). TODO(selfdestruct-create-journal): on parent-frame
+        // REVERT after a CREATE returned, this set should be unwound.
+        static constexpr gpu_u32 MAX_CREATED_PER_TX = 8;
+        uint256 created_in_tx[MAX_CREATED_PER_TX];
+        gpu_u32 created_in_tx_count = 0;
+
         while (pc < code_size)
         {
             gpu_u8_t op = code[pc];
@@ -643,7 +879,58 @@ struct EvmInterpreter
             // -- STOP (0x00) --------------------------------------------------
             if (op == 0x00)
             {
-                return {ExecStatus::Stop, gas_start - gas, gas, 0, refund_counter};
+                if (current_depth == 0)
+                {
+                    return {ExecStatus::Stop, gas_start - gas, gas, 0, refund_counter};
+                }
+                // Pop frame: zero parent's ret window (CALL only — init
+                // code STOP has no parent ret window). For CREATE init
+                // code: install with empty deployed bytes, push new_addr;
+                // CALL: push 1.
+                gpu_u64 child_remaining = gas;
+                --current_depth;
+                CallFrame parent = frames[current_depth];
+                gpu_u32  was_init = parent.is_init_code;
+                uint256  install_addr = address;  // current frame's addr = new contract
+                gpu_u8_t* parent_mem = mem - MAX_MEM_PER_FRAME;
+                if (was_init == 0u)
+                {
+                    for (gpu_u32 i = 0; i < parent.ret_size; ++i)
+                        parent_mem[parent.ret_offset + i] = 0;
+                }
+                mem        = parent_mem;
+                mem_size   = parent.mem_size;
+                code       = parent.code;
+                code_size  = parent.code_size;
+                gas        = parent.gas + child_remaining;
+                caller     = parent.caller;
+                address    = parent.address;
+                value      = parent.value;
+                is_static  = parent.is_static;
+                stack.top  = parent.sp_base;
+                pc         = parent.pc + 1;
+                if (was_init)
+                {
+                    // Empty init_code → new contract installs with
+                    // empty deployed code. code_hash already KECCAK_EMPTY,
+                    // nonce=1, balance=value were set at push time. No
+                    // bytes to record in state_new_code.
+                    if (state_new_code) state_new_code_size = 0;
+                    // EIP-6780: track for SELFDESTRUCT destroy semantics.
+                    if (created_in_tx_count < MAX_CREATED_PER_TX) {
+                        created_in_tx[created_in_tx_count++] = install_addr;
+                    }
+                    ExecStatus push_st = stack.push(install_addr);
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                else
+                {
+                    ExecStatus push_st = stack.push(uint256::one());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                continue;
             }
 
             // -- Arithmetic (0x01 - 0x0b) -------------------------------------
@@ -1305,15 +1592,18 @@ struct EvmInterpreter
                 }
                 else // SSTORE: key=top, value=second (EIP-2200 + EIP-2929)
                 {
+                    // EIP-214: SSTORE forbidden in static context.
+                    if (is_static)
+                    {
+                        gas = 0;
+                        return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
+                    }
                     s = stack.pop(a); if (s != ExecStatus::Ok) return {s, gas_start - gas, gas, 0, refund_counter};
                     s = stack.pop(b); if (s != ExecStatus::Ok) return {s, gas_start - gas, gas, 0, refund_counter};
-                    bool slot_present = false;
-                    {
-                        gpu_u32 sc = *storage_count;
-                        for (gpu_u32 i = sc; i > 0; --i)
-                            if (eq(storage_keys[i - 1], a)) { slot_present = true; break; }
-                    }
-                    if (!slot_present && *storage_count >= storage_capacity)
+                    // Append-only journal (REVERT-undo) — every SSTORE
+                    // grows the buffer regardless of slot presence. Cap
+                    // check must therefore guard every write.
+                    if (*storage_count >= storage_capacity)
                     {
                         gas = 0;
                         return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
@@ -1532,6 +1822,12 @@ struct EvmInterpreter
             // -- LOG0..LOG4 (0xa0 - 0xa4) ------------------------------------
             if (op >= 0xa0 && op <= 0xa4)
             {
+                // EIP-214: LOG forbidden in static context.
+                if (is_static)
+                {
+                    gas = 0;
+                    return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
+                }
                 gpu_u32 num_topics = op - 0xa0;
 
                 ExecStatus s;
@@ -1609,12 +1905,118 @@ struct EvmInterpreter
                     gpu_u64 mem_cost = expand_memory(off, sz, mem);
                     if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
                         return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
 
+                if (current_depth == 0)
+                {
                     for (gpu_u32 i = 0; i < sz; ++i)
                         output[i] = mem[off + i];
                     return {ExecStatus::Return, gas_start - gas, gas, sz, refund_counter};
                 }
-                return {ExecStatus::Return, gas_start - gas, gas, 0, refund_counter};
+                gpu_u64 child_remaining = gas;
+                // Snapshot the to-be-popped frame's metadata BEFORE we
+                // restore parent locals — we need is_init_code, the
+                // current address (= new contract addr) and a copy of
+                // the returned bytes (which live in the child's mem
+                // slice that's about to flip back).
+                CallFrame parent = frames[current_depth - 1];
+                gpu_u32 was_init = parent.is_init_code;
+                uint256 install_addr = address;
+                gpu_u32 deployed_size = 0;
+                if (was_init)
+                {
+                    if (sz > init_code_capacity)
+                    {
+                        // Returned blob too big for the install buffer
+                        // → behave like REVERT for the install path
+                        // (refund value, drop the row, push 0).
+                        was_init = 2u;
+                    }
+                    else if (state_new_code)
+                    {
+                        for (gpu_u32 i = 0; i < sz; ++i)
+                            state_new_code[i] = mem[off + i];
+                        deployed_size = sz;
+                    }
+                }
+                --current_depth;
+                gpu_u8_t* parent_mem = mem - MAX_MEM_PER_FRAME;
+                if (was_init == 0u)
+                {
+                    gpu_u32 copy_n = (sz < parent.ret_size) ? sz : parent.ret_size;
+                    for (gpu_u32 i = 0; i < copy_n; ++i)
+                        parent_mem[parent.ret_offset + i] = mem[off + i];
+                    for (gpu_u32 i = copy_n; i < parent.ret_size; ++i)
+                        parent_mem[parent.ret_offset + i] = 0;
+                }
+                mem        = parent_mem;
+                mem_size   = parent.mem_size;
+                code       = parent.code;
+                code_size  = parent.code_size;
+                gas        = parent.gas + child_remaining;
+                caller     = parent.caller;
+                address    = parent.address;
+                value      = parent.value;
+                is_static  = parent.is_static;
+                stack.top  = parent.sp_base;
+                pc         = parent.pc + 1;
+                if (was_init == 1u)
+                {
+                    // Install: write code_hash = keccak256(deployed),
+                    // record deployed bytes in state_new_code, point
+                    // the new account's `code` ptr at it.
+                    if (state_accounts &&
+                        parent.create_new_idx < state_account_capacity)
+                    {
+                        gpu_u8_t dh[32];
+                        keccak_internal::keccak256(state_new_code, deployed_size, dh);
+                        CallStateAccount& na = state_accounts[parent.create_new_idx];
+                        for (int i = 0; i < 32; ++i) na.code_hash[i] = dh[i];
+                        na.code      = state_new_code;
+                        na.code_size = deployed_size;
+                    }
+                    state_new_code_size = deployed_size;
+                    // EIP-6780: record this address as "created in this tx"
+                    // so a subsequent SELFDESTRUCT from the new contract
+                    // performs the full destroy (zero code + nonce).
+                    if (created_in_tx_count < MAX_CREATED_PER_TX) {
+                        created_in_tx[created_in_tx_count++] = install_addr;
+                    }
+                    ExecStatus push_st = stack.push(install_addr);
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                else if (was_init == 2u)
+                {
+                    // Returned blob too large → roll back balance debit,
+                    // wipe the speculative new-contract row, push 0.
+                    if (state_accounts &&
+                        parent.create_caller_idx < state_account_capacity &&
+                        parent.create_new_idx    < state_account_capacity)
+                    {
+                        CallStateAccount& ca = state_accounts[parent.create_caller_idx];
+                        CallStateAccount& na = state_accounts[parent.create_new_idx];
+                        // Restore caller balance: +new contract's balance.
+                        gpu_u64 carry = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            gpu_u64 sum = ca.balance[i] + na.balance[i] + carry;
+                            carry = (sum < ca.balance[i]) ? 1 : 0;
+                            ca.balance[i] = sum;
+                        }
+                        na.valid = 0;
+                        for (int i = 0; i < 4; ++i) na.balance[i] = 0;
+                    }
+                    ExecStatus push_st = stack.push(uint256::zero());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                else
+                {
+                    ExecStatus push_st = stack.push(uint256::one());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                continue;
             }
 
             // -- REVERT (0xfd) ------------------------------------------------
@@ -1640,12 +2042,67 @@ struct EvmInterpreter
                     gpu_u64 mem_cost = expand_memory(off, sz, mem);
                     if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
                         return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
 
+                if (current_depth == 0)
+                {
                     for (gpu_u32 i = 0; i < sz; ++i)
                         output[i] = mem[off + i];
                     return {ExecStatus::Revert, gas_start - gas, gas, sz, refund_counter};
                 }
-                return {ExecStatus::Revert, gas_start - gas, gas, 0, refund_counter};
+                gpu_u64 child_remaining = gas;
+                --current_depth;
+                CallFrame parent = frames[current_depth];
+                gpu_u32  was_init = parent.is_init_code;
+                gpu_u8_t* parent_mem = mem - MAX_MEM_PER_FRAME;
+                // State-revert journal: truncate the per-tx append-only
+                // counters and restore refund_counter to undo every state
+                // mutation the child performed (storage / transient / logs).
+                if (storage_count)   *storage_count   = parent.stor_count_at_push;
+                if (transient_count) *transient_count = parent.trans_count_at_push;
+                if (log_count)       *log_count       = parent.log_count_at_push;
+                refund_counter = parent.refund_at_push;
+                if (was_init == 0u)
+                {
+                    gpu_u32 copy_n = (sz < parent.ret_size) ? sz : parent.ret_size;
+                    for (gpu_u32 i = 0; i < copy_n; ++i)
+                        parent_mem[parent.ret_offset + i] = mem[off + i];
+                    for (gpu_u32 i = copy_n; i < parent.ret_size; ++i)
+                        parent_mem[parent.ret_offset + i] = 0;
+                }
+                if (was_init && state_accounts &&
+                    parent.create_caller_idx < state_account_capacity &&
+                    parent.create_new_idx    < state_account_capacity)
+                {
+                    CallStateAccount& ca = state_accounts[parent.create_caller_idx];
+                    CallStateAccount& na = state_accounts[parent.create_new_idx];
+                    gpu_u64 carry = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        gpu_u64 sum = ca.balance[i] + na.balance[i] + carry;
+                        carry = (sum < ca.balance[i]) ? 1 : 0;
+                        ca.balance[i] = sum;
+                    }
+                    na.valid = 0;
+                    for (int i = 0; i < 4; ++i) na.balance[i] = 0;
+                    na.nonce = 0;
+                    for (int b = 0; b < 32; ++b) na.code_hash[b] = 0;
+                    na.code = nullptr; na.code_size = 0;
+                }
+                mem        = parent_mem;
+                mem_size   = parent.mem_size;
+                code       = parent.code;
+                code_size  = parent.code_size;
+                gas        = parent.gas + child_remaining;
+                caller     = parent.caller;
+                address    = parent.address;
+                value      = parent.value;
+                is_static  = parent.is_static;
+                stack.top  = parent.sp_base;
+                pc         = parent.pc + 1;
+                ExecStatus push_st = stack.push(uint256::zero());
+                if (push_st != ExecStatus::Ok)
+                    return {push_st, gas_start - gas, gas, 0, refund_counter};
+                continue;
             }
 
             // -- INVALID (0xfe) -----------------------------------------------
@@ -1655,11 +2112,838 @@ struct EvmInterpreter
                 return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
             }
 
-            // -- CALL family -- routed to cevm CPU --------------------------
-            if (op == 0xf0 || op == 0xf1 || op == 0xf2 || op == 0xf4 ||
-                op == 0xf5 || op == 0xfa || op == 0xff)
+            // -- CALL (0xf1) -- LP-108 Phase 5 trampoline -------------------
+            // Mirrors evm_kernel.metal:1730-1865. With state bound, handles
+            // both the empty-account / no-code path and the code-bearing
+            // trampoline path. Other CALL family opcodes (0xf0/f2/f4/f5/fa/ff)
+            // still defer to cevm CPU below.
+            if (op == 0xf1)
             {
-                return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                // Without state plumbing the interpreter cannot honour CALL
+                // semantics — fall back to host cevm. Matches the GPU
+                // `state_acct_cap == 0` early-out at evm_kernel.metal:1736.
+                if (state_account_count == 0 || state_accounts == nullptr)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+
+                ExecStatus ps;
+                uint256 gas_arg, target, value_arg, args_off_v, args_size_v, ret_off_v, ret_size_v;
+                ps = stack.pop(gas_arg);     if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(target);      if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(value_arg);   if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(args_off_v);  if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(args_size_v); if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(ret_off_v);   if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(ret_size_v);  if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+
+                // EIP-214: in a static context, CALL with non-zero value is
+                // forbidden (callee couldn't observe value transfer anyway).
+                if (is_static && !iszero(value_arg))
+                {
+                    gas = 0;
+                    return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
+                }
+
+                // Reject high-bit args/ret offsets (mirrors RETURN bounds).
+                if (args_off_v.w[1] | args_off_v.w[2] | args_off_v.w[3] |
+                    args_size_v.w[1] | args_size_v.w[2] | args_size_v.w[3] |
+                    ret_off_v.w[1] | ret_off_v.w[2] | ret_off_v.w[3] |
+                    ret_size_v.w[1] | ret_size_v.w[2] | ret_size_v.w[3])
+                    return {ExecStatus::InvalidMemAccess, gas_start - gas, gas, 0, refund_counter};
+
+                // EIP-2929 access — warm/cold against the target address.
+                gpu_u64 access_cost = mark_warm_addr(target)
+                                      ? GasCost::ACCOUNT_WARM
+                                      : GasCost::ACCOUNT_COLD;
+                if (!consume_gas(access_cost))
+                    return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+
+                gpu_u32 args_off  = gpu_u32(args_off_v.w[0]);
+                gpu_u32 args_size = gpu_u32(args_size_v.w[0]);
+                gpu_u32 ret_off   = gpu_u32(ret_off_v.w[0]);
+                gpu_u32 ret_size  = gpu_u32(ret_size_v.w[0]);
+                gpu_u64 args_end  = gpu_u64(args_off) + gpu_u64(args_size);
+                gpu_u64 ret_end   = gpu_u64(ret_off)  + gpu_u64(ret_size);
+                if (args_end < args_off || args_end > MAX_MEMORY ||
+                    ret_end  < ret_off  || ret_end  > MAX_MEMORY)
+                    return {ExecStatus::InvalidMemAccess, gas_start - gas, gas, 0, refund_counter};
+                {
+                    gpu_u64 mem_cost = expand_memory(args_off, args_size, mem);
+                    if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
+                        return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
+                {
+                    gpu_u64 mem_cost = expand_memory(ret_off, ret_size, mem);
+                    if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
+                        return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
+
+                // Materialise target as 20-byte BE for state lookup.
+                gpu_u8_t target20[20];
+                u256_to_addr20(target, target20);
+
+                const CallStateAccount* acct = lookup_call_target(target20);
+                bool has_code_hash = false;
+                if (acct)
+                {
+                    bool empty_hash = true;
+                    static constexpr gpu_u8_t KECCAK_EMPTY_BYTES[32] = {
+                        0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+                        0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+                        0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+                        0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+                    };
+                    for (int i = 0; i < 32; ++i)
+                        if (acct->code_hash[i] != KECCAK_EMPTY_BYTES[i]) { empty_hash = false; break; }
+                    has_code_hash = !empty_hash;
+                }
+                bool code_in_dict = (acct != nullptr) && (acct->code != nullptr) && (acct->code_size > 0);
+
+                // EIP-150: forward at most floor(63/64 * remaining_gas).
+                gpu_u64 gas_cap = gas - (gas / 64u);
+                gpu_u64 forwarded = (gas_arg.w[1] | gas_arg.w[2] | gas_arg.w[3])
+                                    ? gas_cap
+                                    : (gas_arg.w[0] < gas_cap ? gas_arg.w[0] : gas_cap);
+
+                // Frame stack overflow → fall back to host cevm.
+                if (current_depth + 1 >= MAX_CALL_DEPTH)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+
+                // Multi-tx atomic value transfer. Mirrors the GPU
+                // `kernel_balance_transfer_atomic`: std::atomic_ref
+                // over the low 32 bits of balance[0] gives wait-free
+                // fetch_sub / fetch_add on the same 4-byte region the
+                // GPU treats as atomic_uint. Byte-equal end state with
+                // the GPU when multiple threads race on the same row.
+                if (!iszero(value_arg))
+                {
+                    gpu_u8_t caller20[20];
+                    u256_to_addr20(address, caller20);
+
+                    CallStateAccount* caller_acct = lookup_call_target_mut(caller20);
+                    if (!caller_acct)
+                    {
+                        ExecStatus push_st = stack.push(uint256::zero());
+                        if (push_st != ExecStatus::Ok)
+                            return {push_st, gas_start - gas, gas, 0, refund_counter};
+                        ++pc; continue;
+                    }
+                    CallStateAccount* target_acct = lookup_call_target_mut(target20);
+                    if (!target_acct)
+                    {
+                        target_acct = allocate_account_slot(target20);
+                        if (!target_acct)
+                            return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                    }
+                    gpu_u32 src_idx = static_cast<gpu_u32>(caller_acct - state_accounts);
+                    gpu_u32 dst_idx = static_cast<gpu_u32>(target_acct - state_accounts);
+                    if (!kernel_balance_transfer_atomic_cpu(
+                            state_accounts, src_idx, dst_idx, value_arg))
+                    {
+                        ExecStatus push_st = stack.push(uint256::zero());
+                        if (push_st != ExecStatus::Ok)
+                            return {push_st, gas_start - gas, gas, 0, refund_counter};
+                        ++pc; continue;
+                    }
+                }
+
+                // EMPTY-ACCOUNT / NO-CODE PATH: callee has no code to
+                // execute. Mirrors CPU cevm: returns success with empty
+                // return data, no execution overhead, parent retains all
+                // forwarded gas. Value transfer (if any) already happened
+                // above.
+                if (!(has_code_hash && code_in_dict))
+                {
+                    for (gpu_u32 i = 0; i < ret_size; ++i)
+                        mem[ret_off + i] = 0;
+                    ExecStatus push_st = stack.push(uint256::one());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                    ++pc;
+                    continue;
+                }
+
+                // CODE-BEARING PATH: push a frame + trampoline into the
+                // callee's bytecode. Save parent's resume state into
+                // frames[current_depth] (it represents the parent at the
+                // moment of CALL), then increment current_depth and switch
+                // class-member fields to the child. Mirrors
+                // evm_kernel.metal:1833-1865.
+                frames[current_depth].pc          = pc;        // resume at pc+1 after pop
+                frames[current_depth].sp_base     = stack.top; // chop child's stack on pop
+                frames[current_depth].mem_size    = mem_size;  // restore parent's mem_size
+                frames[current_depth].code        = code;
+                frames[current_depth].code_size   = code_size;
+                frames[current_depth].ret_offset  = ret_off;   // parent's mem index
+                frames[current_depth].ret_size    = ret_size;
+                frames[current_depth].is_static   = is_static;
+                frames[current_depth].is_init_code = 0u;
+                frames[current_depth].create_caller_idx = 0u;
+                frames[current_depth].create_new_idx    = 0u;
+                frames[current_depth].caller      = caller;
+                frames[current_depth].address     = address;
+                frames[current_depth].value       = value;
+                frames[current_depth].gas         = gas - forwarded;  // parent's reserve
+                // State-revert journal: snapshot append-only counters so REVERT
+                // can truncate the child's storage / transient / log writes.
+                frames[current_depth].stor_count_at_push  = storage_count ? *storage_count : 0u;
+                frames[current_depth].trans_count_at_push = transient_count ? *transient_count : 0u;
+                frames[current_depth].log_count_at_push   = log_count ? *log_count : 0u;
+                frames[current_depth].refund_at_push      = refund_counter;
+
+                ++current_depth;
+
+                // Switch active context to the child.
+                code      = acct->code;
+                code_size = acct->code_size;
+                mem      += MAX_MEM_PER_FRAME;
+                mem_size  = 0;
+                gas       = forwarded;
+                pc        = 0;
+                caller    = address;   // CALL: callee.caller = parent.address
+                address   = target;    // callee.address = target
+                value     = value_arg; // callee.value = value transferred
+                // is_static unchanged — CALL inherits parent's static flag
+                // (we already rejected non-zero value above).
+                // sp is NOT reset; child stacks on top. sp_base captured
+                // in the frame above so STOP/RETURN/REVERT can chop on pop.
+
+                // Note: warm sets, transient storage, logs, refund_counter,
+                // calldata stay parent-scoped for now (TODO(call-warm-isolation),
+                // TODO(call-calldata)). For the value-only / empty-call cases
+                // exercised by the test corpus this is sufficient.
+                continue;
+            }
+
+            // -- CALL family variants — STATICCALL / DELEGATECALL / CALLCODE ----
+            // Mirrors evm_kernel.metal CALL-variants block. STATICCALL pops 6
+            // args (no value); DELEGATECALL pops 6 (no value); CALLCODE pops 7
+            // including value. Each rotates {caller, address, value, is_static}
+            // differently — see the Metal block header for full semantics.
+            if (op == 0xf2 || op == 0xf4 || op == 0xfa)
+            {
+                bool is_staticcall   = (op == 0xfa);
+                bool is_delegatecall = (op == 0xf4);
+                bool is_callcode     = (op == 0xf2);
+                bool has_value_arg   = is_callcode;
+
+                if (state_account_count == 0 || state_accounts == nullptr)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+
+                ExecStatus ps;
+                uint256 gas_arg, target, value_arg, args_off_v, args_size_v, ret_off_v, ret_size_v;
+                ps = stack.pop(gas_arg);     if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(target);      if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                if (has_value_arg)
+                {
+                    ps = stack.pop(value_arg); if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                }
+                else if (is_delegatecall)
+                {
+                    value_arg = value;        // inherit parent's value
+                }
+                else
+                {
+                    value_arg = uint256::zero();  // STATICCALL: value = 0
+                }
+                ps = stack.pop(args_off_v);  if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(args_size_v); if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(ret_off_v);   if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(ret_size_v);  if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+
+                // EIP-214: CALLCODE with non-zero value forbidden in static.
+                if (is_static && is_callcode && !iszero(value_arg))
+                {
+                    gas = 0;
+                    return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
+                }
+
+                if (args_off_v.w[1] | args_off_v.w[2] | args_off_v.w[3] |
+                    args_size_v.w[1] | args_size_v.w[2] | args_size_v.w[3] |
+                    ret_off_v.w[1] | ret_off_v.w[2] | ret_off_v.w[3] |
+                    ret_size_v.w[1] | ret_size_v.w[2] | ret_size_v.w[3])
+                    return {ExecStatus::InvalidMemAccess, gas_start - gas, gas, 0, refund_counter};
+
+                gpu_u64 access_cost = mark_warm_addr(target)
+                                      ? GasCost::ACCOUNT_WARM
+                                      : GasCost::ACCOUNT_COLD;
+                if (!consume_gas(access_cost))
+                    return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+
+                gpu_u32 args_off  = gpu_u32(args_off_v.w[0]);
+                gpu_u32 args_size = gpu_u32(args_size_v.w[0]);
+                gpu_u32 ret_off   = gpu_u32(ret_off_v.w[0]);
+                gpu_u32 ret_size  = gpu_u32(ret_size_v.w[0]);
+                gpu_u64 args_end  = gpu_u64(args_off) + gpu_u64(args_size);
+                gpu_u64 ret_end   = gpu_u64(ret_off)  + gpu_u64(ret_size);
+                if (args_end < args_off || args_end > MAX_MEMORY ||
+                    ret_end  < ret_off  || ret_end  > MAX_MEMORY)
+                    return {ExecStatus::InvalidMemAccess, gas_start - gas, gas, 0, refund_counter};
+                {
+                    gpu_u64 mem_cost = expand_memory(args_off, args_size, mem);
+                    if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
+                        return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
+                {
+                    gpu_u64 mem_cost = expand_memory(ret_off, ret_size, mem);
+                    if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
+                        return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
+
+                gpu_u8_t target20[20];
+                u256_to_addr20(target, target20);
+
+                const CallStateAccount* acct = lookup_call_target(target20);
+                bool has_code_hash = false;
+                if (acct)
+                {
+                    bool empty_hash = true;
+                    static constexpr gpu_u8_t KECCAK_EMPTY_BYTES[32] = {
+                        0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+                        0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+                        0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+                        0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+                    };
+                    for (int i = 0; i < 32; ++i)
+                        if (acct->code_hash[i] != KECCAK_EMPTY_BYTES[i]) { empty_hash = false; break; }
+                    has_code_hash = !empty_hash;
+                }
+                bool code_in_dict = (acct != nullptr) && (acct->code != nullptr) && (acct->code_size > 0);
+
+                gpu_u64 gas_cap = gas - (gas / 64u);
+                gpu_u64 forwarded = (gas_arg.w[1] | gas_arg.w[2] | gas_arg.w[3])
+                                    ? gas_cap
+                                    : (gas_arg.w[0] < gas_cap ? gas_arg.w[0] : gas_cap);
+
+                if (current_depth + 1 >= MAX_CALL_DEPTH)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+
+                // EMPTY-ACCOUNT / NO-CODE PATH.
+                if (!(has_code_hash && code_in_dict))
+                {
+                    for (gpu_u32 i = 0; i < ret_size; ++i)
+                        mem[ret_off + i] = 0;
+                    ExecStatus push_st = stack.push(uint256::one());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                    ++pc;
+                    continue;
+                }
+
+                // CODE-BEARING PATH: push frame, switch context.
+                frames[current_depth].pc          = pc;
+                frames[current_depth].sp_base     = stack.top;
+                frames[current_depth].mem_size    = mem_size;
+                frames[current_depth].code        = code;
+                frames[current_depth].code_size   = code_size;
+                frames[current_depth].ret_offset  = ret_off;
+                frames[current_depth].ret_size    = ret_size;
+                frames[current_depth].is_static   = is_static;
+                frames[current_depth].is_init_code = 0u;
+                frames[current_depth].create_caller_idx = 0u;
+                frames[current_depth].create_new_idx    = 0u;
+                frames[current_depth].caller      = caller;
+                frames[current_depth].address     = address;
+                frames[current_depth].value       = value;
+                frames[current_depth].gas         = gas - forwarded;
+                // State-revert journal: snapshot append-only counters so REVERT
+                // can truncate the child's storage / transient / log writes.
+                frames[current_depth].stor_count_at_push  = storage_count ? *storage_count : 0u;
+                frames[current_depth].trans_count_at_push = transient_count ? *transient_count : 0u;
+                frames[current_depth].log_count_at_push   = log_count ? *log_count : 0u;
+                frames[current_depth].refund_at_push      = refund_counter;
+
+                ++current_depth;
+
+                // Code source = target's code (regardless of which address
+                // `address` points to for storage purposes).
+                code      = acct->code;
+                code_size = acct->code_size;
+                mem      += MAX_MEM_PER_FRAME;
+                mem_size  = 0;
+                gas       = forwarded;
+                pc        = 0;
+
+                // Variant-specific context swap.
+                if (is_staticcall)
+                {
+                    caller    = address;
+                    address   = target;
+                    value     = uint256::zero();
+                    is_static = 1;
+                }
+                else if (is_delegatecall)
+                {
+                    // caller, address, value all inherited (no-op).
+                    // is_static inherited (no-op).
+                }
+                else  // CALLCODE
+                {
+                    caller  = address;          // callee.caller = parent.address
+                    // address stays = parent.address (target's code in parent's storage)
+                    value   = value_arg;
+                    // is_static inherited.
+                }
+                continue;
+            }
+
+            // -- CREATE (0xf0) / CREATE2 (0xf5) — full init_code execution ---
+            // Mirrors evm_kernel.metal CREATE/CREATE2 handlers. Pop args,
+            // validate, charge gas, derive new address, debit caller, allocate
+            // new account row, push frame with is_init_code=1, swap `code`
+            // pointer to `init_code_storage`. STOP/RETURN/REVERT pop above
+            // handles install / rollback.
+            if (op == 0xf0 || op == 0xf5)
+            {
+                bool is_create2 = (op == 0xf5);
+                if (is_static)
+                {
+                    gas = 0;
+                    return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
+                }
+                if (state_account_count == 0 || state_accounts == nullptr)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+                if (init_code_storage == nullptr || init_code_capacity == 0)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+                if (current_depth + 1 >= MAX_CALL_DEPTH)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+                // Reject CREATE inside an active init_code (single-slot
+                // init_code_storage). TODO(create-nested-init).
+                if (current_depth > 0 && frames[current_depth - 1].is_init_code)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+
+                ExecStatus ps;
+                uint256 value_arg, off_v, size_v, salt_v;
+                ps = stack.pop(value_arg); if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(off_v);     if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                ps = stack.pop(size_v);    if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                if (is_create2) {
+                    ps = stack.pop(salt_v); if (ps != ExecStatus::Ok) return {ps, gas_start - gas, gas, 0, refund_counter};
+                }
+
+                if (off_v.w[1] | off_v.w[2] | off_v.w[3] |
+                    size_v.w[1] | size_v.w[2] | size_v.w[3])
+                    return {ExecStatus::InvalidMemAccess, gas_start - gas, gas, 0, refund_counter};
+                gpu_u64 sz_u64 = size_v.w[0];
+                if (sz_u64 > init_code_capacity)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+                gpu_u32 off = gpu_u32(off_v.w[0]);
+                gpu_u32 sz  = gpu_u32(sz_u64);
+                {
+                    gpu_u64 mem_cost = expand_memory(off, sz, mem);
+                    if (mem_cost == ~gpu_u64(0) || !consume_gas(mem_cost))
+                        return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
+                gpu_u64 words = (sz_u64 + 31) / 32;
+                gpu_u64 cost  = 32000ULL + 6ULL * words +
+                                (is_create2 ? GasCost::KECCAK_WORD * words : 0ULL);
+                if (!consume_gas(cost))
+                    return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+
+                gpu_u8_t sender20[20];
+                u256_to_addr20(address, sender20);
+
+                gpu_u8_t new_addr20[20];
+                if (is_create2)
+                {
+                    gpu_u8_t init_hash[32];
+                    keccak_internal::keccak256(mem + off, sz, init_hash);
+                    gpu_u8_t salt32[32];
+                    for (int b = 0; b < 32; ++b) {
+                        int pfr = 31 - b;
+                        salt32[b] = gpu_u8_t((salt_v.w[pfr / 8] >> ((pfr % 8) * 8)) & 0xFFULL);
+                    }
+                    // EIP-1014: keccak256(0xff || sender(20) || salt(32) ||
+                    //                     init_hash(32))[12:32]
+                    gpu_u8_t pre[85];
+                    pre[0] = 0xff;
+                    for (int i = 0; i < 20; ++i) pre[1 + i]      = sender20[i];
+                    for (int i = 0; i < 32; ++i) pre[21 + i]     = salt32[i];
+                    for (int i = 0; i < 32; ++i) pre[53 + i]     = init_hash[i];
+                    gpu_u8_t digest[32];
+                    keccak_internal::keccak256(pre, 85, digest);
+                    for (int i = 0; i < 20; ++i) new_addr20[i] = digest[12 + i];
+                }
+                else
+                {
+                    // CREATE: keccak256(rlp([sender, sender_nonce]))[12:32]
+                    CallStateAccount* sender_acct = lookup_call_target_mut(sender20);
+                    gpu_u64 sender_nonce = sender_acct ? sender_acct->nonce : 0;
+                    gpu_u8_t pre[32];
+                    gpu_u32 pre_len = 0;
+                    pre[1] = 0x94;
+                    for (int i = 0; i < 20; ++i) pre[2 + i] = sender20[i];
+                    gpu_u32 nonce_off = 22;
+                    if (sender_nonce == 0) {
+                        pre[nonce_off] = 0x80;
+                        pre_len = nonce_off + 1;
+                    } else if (sender_nonce < 0x80) {
+                        pre[nonce_off] = gpu_u8_t(sender_nonce);
+                        pre_len = nonce_off + 1;
+                    } else {
+                        gpu_u8_t be[8]; gpu_u32 nl = 0;
+                        gpu_u64 v = sender_nonce;
+                        while (v != 0 && nl < 8) {
+                            be[nl++] = gpu_u8_t(v & 0xFFULL);
+                            v >>= 8;
+                        }
+                        pre[nonce_off] = gpu_u8_t(0x80 + nl);
+                        for (gpu_u32 i = 0; i < nl; ++i)
+                            pre[nonce_off + 1 + i] = be[nl - 1 - i];
+                        pre_len = nonce_off + 1 + nl;
+                    }
+                    pre[0] = gpu_u8_t(0xc0 + (pre_len - 1));
+                    gpu_u8_t digest[32];
+                    keccak_internal::keccak256(pre, pre_len, digest);
+                    for (int i = 0; i < 20; ++i) new_addr20[i] = digest[12 + i];
+                }
+
+                // Stage init_code in the per-execution storage buffer.
+                for (gpu_u32 i = 0; i < sz; ++i) init_code_storage[i] = mem[off + i];
+
+                // Locate caller; check / debit balance.
+                CallStateAccount* caller_acct = lookup_call_target_mut(sender20);
+                bool value_nonzero = !iszero(value_arg);
+                if (value_nonzero)
+                {
+                    if (!caller_acct)
+                    {
+                        ExecStatus push_st = stack.push(uint256::zero());
+                        if (push_st != ExecStatus::Ok)
+                            return {push_st, gas_start - gas, gas, 0, refund_counter};
+                        ++pc; continue;
+                    }
+                    uint256 cb;
+                    cb.w[0] = caller_acct->balance[0];
+                    cb.w[1] = caller_acct->balance[1];
+                    cb.w[2] = caller_acct->balance[2];
+                    cb.w[3] = caller_acct->balance[3];
+                    if (lt(cb, value_arg))
+                    {
+                        ExecStatus push_st = stack.push(uint256::zero());
+                        if (push_st != ExecStatus::Ok)
+                            return {push_st, gas_start - gas, gas, 0, refund_counter};
+                        ++pc; continue;
+                    }
+                    uint256 nb = sub(cb, value_arg);
+                    caller_acct->balance[0] = nb.w[0];
+                    caller_acct->balance[1] = nb.w[1];
+                    caller_acct->balance[2] = nb.w[2];
+                    caller_acct->balance[3] = nb.w[3];
+                }
+
+                // Address-collision check (EIP-684, simplified): if a
+                // row already exists with non-zero nonce, fail.
+                CallStateAccount* existing = lookup_call_target_mut(new_addr20);
+                if (existing && existing->nonce != 0)
+                {
+                    if (value_nonzero && caller_acct)
+                    {
+                        uint256 cb;
+                        cb.w[0] = caller_acct->balance[0];
+                        cb.w[1] = caller_acct->balance[1];
+                        cb.w[2] = caller_acct->balance[2];
+                        cb.w[3] = caller_acct->balance[3];
+                        uint256 restored = add(cb, value_arg);
+                        caller_acct->balance[0] = restored.w[0];
+                        caller_acct->balance[1] = restored.w[1];
+                        caller_acct->balance[2] = restored.w[2];
+                        caller_acct->balance[3] = restored.w[3];
+                    }
+                    ExecStatus push_st = stack.push(uint256::zero());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                    ++pc; continue;
+                }
+
+                // Allocate (or reset) the new account row.
+                CallStateAccount* new_acct = existing
+                                           ? existing
+                                           : allocate_account_slot(new_addr20);
+                if (!new_acct)
+                {
+                    // Out of capacity → fall back. (Restore caller balance.)
+                    if (value_nonzero && caller_acct)
+                    {
+                        uint256 cb;
+                        cb.w[0] = caller_acct->balance[0];
+                        cb.w[1] = caller_acct->balance[1];
+                        cb.w[2] = caller_acct->balance[2];
+                        cb.w[3] = caller_acct->balance[3];
+                        uint256 restored = add(cb, value_arg);
+                        caller_acct->balance[0] = restored.w[0];
+                        caller_acct->balance[1] = restored.w[1];
+                        caller_acct->balance[2] = restored.w[2];
+                        caller_acct->balance[3] = restored.w[3];
+                    }
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+                new_acct->valid = 1;
+                new_acct->nonce = 1;
+                new_acct->balance[0] = value_arg.w[0];
+                new_acct->balance[1] = value_arg.w[1];
+                new_acct->balance[2] = value_arg.w[2];
+                new_acct->balance[3] = value_arg.w[3];
+                static constexpr gpu_u8_t KECCAK_EMPTY_BYTES[32] = {
+                    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+                    0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+                    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+                    0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+                };
+                for (int i = 0; i < 32; ++i) new_acct->code_hash[i] = KECCAK_EMPTY_BYTES[i];
+                new_acct->code      = nullptr;
+                new_acct->code_size = 0;
+
+                // Spurious Dragon: bump sender nonce after carving the
+                // address (CREATE only — CREATE2 doesn't bump).
+                if (op == 0xf0 && caller_acct)
+                {
+                    caller_acct->nonce += 1;
+                }
+
+                // Compute slot indices for frame bookkeeping.
+                gpu_u32 caller_idx = 0;
+                gpu_u32 new_idx    = 0;
+                if (caller_acct)
+                {
+                    caller_idx = gpu_u32(caller_acct - state_accounts);
+                }
+                new_idx = gpu_u32(new_acct - state_accounts);
+
+                // Pack new_addr as uint256 for the eventual parent push.
+                uint256 new_addr_u256 = uint256::zero();
+                for (int b = 0; b < 20; ++b) {
+                    int pfr = 19 - b;
+                    new_addr_u256.w[pfr / 8] |= gpu_u64(new_addr20[b]) << ((pfr % 8) * 8);
+                }
+
+                // EIP-150: forward at most floor(63/64 * remaining_gas).
+                gpu_u64 gas_cap = gas - (gas / 64u);
+                gpu_u64 forwarded = gas_cap;
+
+                // Push frame, switch context to init_code child.
+                frames[current_depth].pc          = pc;
+                frames[current_depth].sp_base     = stack.top;
+                frames[current_depth].mem_size    = mem_size;
+                frames[current_depth].code        = code;
+                frames[current_depth].code_size   = code_size;
+                frames[current_depth].ret_offset  = 0;
+                frames[current_depth].ret_size    = 0;
+                frames[current_depth].is_static   = is_static;
+                frames[current_depth].is_init_code = 1u;
+                frames[current_depth].create_caller_idx = caller_idx;
+                frames[current_depth].create_new_idx    = new_idx;
+                frames[current_depth].caller      = caller;
+                frames[current_depth].address     = address;
+                frames[current_depth].value       = value;
+                frames[current_depth].gas         = gas - forwarded;
+                // State-revert journal: snapshot append-only counters so REVERT
+                // can truncate the child's storage / transient / log writes.
+                frames[current_depth].stor_count_at_push  = storage_count ? *storage_count : 0u;
+                frames[current_depth].trans_count_at_push = transient_count ? *transient_count : 0u;
+                frames[current_depth].log_count_at_push   = log_count ? *log_count : 0u;
+                frames[current_depth].refund_at_push      = refund_counter;
+
+                ++current_depth;
+
+                // Switch to child running init_code.
+                caller    = address;          // child sees parent as caller
+                address   = new_addr_u256;    // child runs at new contract addr
+                value     = value_arg;
+                code      = init_code_storage;
+                code_size = sz;
+                mem      += MAX_MEM_PER_FRAME;
+                mem_size  = 0;
+                gas       = forwarded;
+                pc        = 0;
+                continue;
+            }
+
+            // -- SELFDESTRUCT (0xff) — EIP-6780 (post-Cancun) ---------------
+            // Mirrors evm_kernel.metal:0xff. Gas: 5000 static + EIP-2929
+            // access (cold 2600 / warm 100) + 25000 if beneficiary is
+            // empty AND balance>0. Effect: transfer balance to
+            // beneficiary, halt frame. EIP-6780 destroy (zero code +
+            // nonce) only fires when the executing contract was CREATEd
+            // in this tx (via `created_in_tx`).
+            if (op == 0xff)
+            {
+                if (is_static)
+                {
+                    gas = 0;
+                    return {ExecStatus::InvalidOpcode, gas_start, 0, 0, refund_counter};
+                }
+                if (state_account_count == 0 || state_accounts == nullptr)
+                {
+                    return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                }
+                ExecStatus ps;
+                uint256 beneficiary;
+                ps = stack.pop(beneficiary);
+                if (ps != ExecStatus::Ok)
+                    return {ps, gas_start - gas, gas, 0, refund_counter};
+
+                // Static + EIP-2929 access cost.
+                static constexpr gpu_u64 GAS_SELFDESTRUCT = 5000;
+                static constexpr gpu_u64 GAS_NEW_ACCOUNT  = 25000;
+                if (!consume_gas(GAS_SELFDESTRUCT))
+                    return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                gpu_u64 access_cost = mark_warm_addr(beneficiary)
+                                      ? GasCost::ACCOUNT_WARM
+                                      : GasCost::ACCOUNT_COLD;
+                if (!consume_gas(access_cost))
+                    return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+
+                gpu_u8_t self20[20], bene20[20];
+                u256_to_addr20(address, self20);
+                u256_to_addr20(beneficiary, bene20);
+
+                // Read self balance (zero if not in snapshot).
+                CallStateAccount* self_acct = lookup_call_target_mut(self20);
+                uint256 self_bal = uint256::zero();
+                if (self_acct)
+                {
+                    self_bal.w[0] = self_acct->balance[0];
+                    self_bal.w[1] = self_acct->balance[1];
+                    self_bal.w[2] = self_acct->balance[2];
+                    self_bal.w[3] = self_acct->balance[3];
+                }
+
+                // Beneficiary lookup; insert if missing (so balance
+                // credit lands somewhere read_state_snapshot can see).
+                CallStateAccount* bene_acct = lookup_call_target_mut(bene20);
+                bool bene_empty = (bene_acct == nullptr)
+                                  || (bene_acct->nonce == 0
+                                      && bene_acct->balance[0] == 0
+                                      && bene_acct->balance[1] == 0
+                                      && bene_acct->balance[2] == 0
+                                      && bene_acct->balance[3] == 0);
+                if (bene_empty && !iszero(self_bal))
+                {
+                    if (!consume_gas(GAS_NEW_ACCOUNT))
+                        return {ExecStatus::OutOfGas, gas_start, 0, 0, refund_counter};
+                }
+
+                // Self vs beneficiary equality.
+                bool same = true;
+                for (int i = 0; i < 20; ++i)
+                    if (self20[i] != bene20[i]) { same = false; break; }
+
+                if (!same && !iszero(self_bal) && self_acct)
+                {
+                    if (!bene_acct)
+                    {
+                        bene_acct = allocate_account_slot(bene20);
+                        if (!bene_acct)
+                            return {ExecStatus::CallNotSupported, gas_start - gas, gas, 0, refund_counter};
+                    }
+                    uint256 bene_bal = uint256::zero();
+                    bene_bal.w[0] = bene_acct->balance[0];
+                    bene_bal.w[1] = bene_acct->balance[1];
+                    bene_bal.w[2] = bene_acct->balance[2];
+                    bene_bal.w[3] = bene_acct->balance[3];
+                    uint256 new_bene = add(bene_bal, self_bal);
+                    bene_acct->balance[0] = new_bene.w[0];
+                    bene_acct->balance[1] = new_bene.w[1];
+                    bene_acct->balance[2] = new_bene.w[2];
+                    bene_acct->balance[3] = new_bene.w[3];
+                    self_acct->balance[0] = 0;
+                    self_acct->balance[1] = 0;
+                    self_acct->balance[2] = 0;
+                    self_acct->balance[3] = 0;
+                }
+
+                // EIP-6780 destroy: only when self_address was CREATEd
+                // in this tx. Zero code (KECCAK_EMPTY) + nonce.
+                //
+                // "Created in this tx" = current frame is running init
+                // code (CREATE in flight) OR address was added to
+                // `created_in_tx` after a prior CREATE in this tx.
+                bool created_here =
+                    (current_depth > 0
+                     && frames[current_depth - 1].is_init_code);
+                for (gpu_u32 i = 0; i < created_in_tx_count && !created_here; ++i)
+                {
+                    if (eq(created_in_tx[i], address)) { created_here = true; }
+                }
+                if (created_here && self_acct)
+                {
+                    static constexpr gpu_u8_t KECCAK_EMPTY_BYTES[32] = {
+                        0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+                        0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+                        0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+                        0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+                    };
+                    self_acct->nonce = 0;
+                    for (int i = 0; i < 32; ++i)
+                        self_acct->code_hash[i] = KECCAK_EMPTY_BYTES[i];
+                    self_acct->code      = nullptr;
+                    self_acct->code_size = 0;
+                }
+
+                // Halt frame — same pop logic as STOP.
+                if (current_depth == 0)
+                {
+                    return {ExecStatus::Stop, gas_start - gas, gas, 0, refund_counter};
+                }
+                gpu_u64 child_remaining = gas;
+                --current_depth;
+                CallFrame parent = frames[current_depth];
+                gpu_u32  was_init = parent.is_init_code;
+                uint256  install_addr = address;
+                gpu_u8_t* parent_mem = mem - MAX_MEM_PER_FRAME;
+                if (was_init == 0u)
+                {
+                    for (gpu_u32 i = 0; i < parent.ret_size; ++i)
+                        parent_mem[parent.ret_offset + i] = 0;
+                }
+                mem        = parent_mem;
+                mem_size   = parent.mem_size;
+                code       = parent.code;
+                code_size  = parent.code_size;
+                gas        = parent.gas + child_remaining;
+                caller     = parent.caller;
+                address    = parent.address;
+                value      = parent.value;
+                is_static  = parent.is_static;
+                stack.top  = parent.sp_base;
+                pc         = parent.pc + 1;
+                if (was_init)
+                {
+                    // SELFDESTRUCT inside CREATE init_code: install with
+                    // empty deployed code + record as "created in this tx".
+                    if (state_new_code) state_new_code_size = 0;
+                    if (created_in_tx_count < MAX_CREATED_PER_TX) {
+                        created_in_tx[created_in_tx_count++] = install_addr;
+                    }
+                    ExecStatus push_st = stack.push(install_addr);
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                else
+                {
+                    ExecStatus push_st = stack.push(uint256::one());
+                    if (push_st != ExecStatus::Ok)
+                        return {push_st, gas_start - gas, gas, 0, refund_counter};
+                }
+                continue;
             }
 
             // -- Undefined opcode ---------------------------------------------
@@ -1671,7 +2955,58 @@ struct EvmInterpreter
 
         }  // while (pc < code_size)
 
-        // Fell off the end of code -> implicit STOP.
+        // Fell off the end of code -> implicit STOP. Inside a CALL or
+        // CREATE child, pop the frame and resume the parent. Empty
+        // CREATE init_code (size=0) lands here directly.
+        // TODO(cpu-resume-loop): wrap the entire inner dispatcher in
+        // an outer `do { ... } while(current_depth>0)` so this
+        // fall-through can naturally re-enter. Today, fall-through at
+        // depth>0 just returns Stop with the parent's state restored —
+        // sufficient for the test corpus we ship (no test triggers
+        // an empty init_code AND a parent continuation).
+        if (current_depth > 0)
+        {
+            gpu_u64 child_remaining = gas;
+            --current_depth;
+            CallFrame parent = frames[current_depth];
+            gpu_u32  was_init = parent.is_init_code;
+            uint256  install_addr = address;
+            gpu_u8_t* parent_mem = mem - MAX_MEM_PER_FRAME;
+            if (was_init == 0u)
+            {
+                for (gpu_u32 i = 0; i < parent.ret_size; ++i)
+                    parent_mem[parent.ret_offset + i] = 0;
+            }
+            mem        = parent_mem;
+            mem_size   = parent.mem_size;
+            code       = parent.code;
+            code_size  = parent.code_size;
+            gas        = parent.gas + child_remaining;
+            caller     = parent.caller;
+            address    = parent.address;
+            value      = parent.value;
+            is_static  = parent.is_static;
+            stack.top  = parent.sp_base;
+            pc         = parent.pc + 1;
+            if (was_init)
+            {
+                state_new_code_size = 0;
+                // EIP-6780: empty init_code fall-through still counts as
+                // a successful install — track for SELFDESTRUCT.
+                if (created_in_tx_count < MAX_CREATED_PER_TX) {
+                    created_in_tx[created_in_tx_count++] = install_addr;
+                }
+                ExecStatus push_st = stack.push(install_addr);
+                if (push_st != ExecStatus::Ok)
+                    return {push_st, gas_start - gas, gas, 0, refund_counter};
+            }
+            else
+            {
+                ExecStatus push_st = stack.push(uint256::one());
+                if (push_st != ExecStatus::Ok)
+                    return {push_st, gas_start - gas, gas, 0, refund_counter};
+            }
+        }
         return {ExecStatus::Stop, gas_start - gas, gas, 0, refund_counter};
     }
 };

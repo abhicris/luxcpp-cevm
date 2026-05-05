@@ -234,10 +234,12 @@ public:
     EvmKernelHostMetal(id<MTLDevice> device,
                        id<MTLCommandQueue> queue,
                        id<MTLComputePipelineState> pipeline_v1,
+                       id<MTLComputePipelineState> pipeline_create2,
                        NSString* name)
         : device_(device)
         , queue_(queue)
         , pipeline_v1_(pipeline_v1)
+        , pipeline_create2_(pipeline_create2)
         , device_name_str_([name UTF8String])
     {}
 
@@ -273,6 +275,113 @@ public:
         return enqueue(txs, ctx, pipeline_v1_);
     }
 
+    void compute_create2_address_batch(
+        std::span<const uint8_t> senders,
+        std::span<const uint8_t> salts,
+        std::span<const uint8_t> initcode_hashes,
+        std::span<uint8_t>       out_addrs,
+        std::size_t              n) override
+    {
+        if (n == 0)
+            return;
+
+        // Strict layout — host-side guard so a misaligned caller fails loud.
+        if (senders.size()         < n * 20 ||
+            salts.size()           < n * 32 ||
+            initcode_hashes.size() < n * 32 ||
+            out_addrs.size()       < n * 20)
+            throw std::runtime_error("compute_create2_address_batch: buffer size mismatch");
+
+        if (pipeline_create2_ == nil)
+            throw std::runtime_error("compute_create2_address_batch: pipeline unavailable");
+
+        std::lock_guard<std::mutex> exec_guard(exec_mutex_);
+
+        const std::size_t senders_size = n * 20;
+        const std::size_t salts_size   = n * 32;
+        const std::size_t hashes_size  = n * 32;
+        const std::size_t out_size     = n * 20;
+        const uint32_t    n_u32        = static_cast<uint32_t>(n);
+
+        id<MTLBuffer> buf_senders = ensure_buf_with(cached_c2_senders_, senders_size,
+                                                   senders.data(), senders_size);
+        id<MTLBuffer> buf_salts   = ensure_buf_with(cached_c2_salts_, salts_size,
+                                                   salts.data(), salts_size);
+        id<MTLBuffer> buf_hashes  = ensure_buf_with(cached_c2_hashes_, hashes_size,
+                                                   initcode_hashes.data(), hashes_size);
+        id<MTLBuffer> buf_out     = ensure_buf(cached_c2_out_, out_size, out_size);
+        id<MTLBuffer> buf_params  = ensure_buf_with(cached_c2_params_, sizeof(uint32_t),
+                                                   &n_u32, sizeof(uint32_t));
+
+        if (!buf_senders || !buf_salts || !buf_hashes || !buf_out || !buf_params)
+            throw std::runtime_error("compute_create2_address_batch: buffer allocation failed");
+
+        id<MTLCommandBuffer> cmd = [queue_ commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pipeline_create2_];
+        [enc setBuffer:buf_senders offset:0 atIndex:0];
+        [enc setBuffer:buf_salts   offset:0 atIndex:1];
+        [enc setBuffer:buf_hashes  offset:0 atIndex:2];
+        [enc setBuffer:buf_out     offset:0 atIndex:3];
+        [enc setBuffer:buf_params  offset:0 atIndex:4];
+
+        NSUInteger tpg = pipeline_create2_.maxTotalThreadsPerThreadgroup;
+        if (tpg > n) tpg = n;
+        MTLSize grid  = MTLSizeMake(n, 1, 1);
+        MTLSize group = MTLSizeMake(tpg, 1, 1);
+        [enc dispatchThreads:grid threadsPerThreadgroup:group];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        if ([cmd error])
+        {
+            NSString* desc = [[cmd error] localizedDescription];
+            throw std::runtime_error(
+                std::string("compute_create2_address_batch GPU error: ")
+                + [desc UTF8String]);
+        }
+
+        std::memcpy(out_addrs.data(), [buf_out contents], out_size);
+    }
+
+    void set_state_snapshot(const HostStateSnapshot& state) override
+    {
+        std::scoped_lock lock(exec_mutex_);
+        pending_state_ = state;
+        state_pending_ = true;
+    }
+
+    HostStateSnapshot read_state_snapshot() override
+    {
+        std::scoped_lock lock(exec_mutex_);
+        HostStateSnapshot out;
+        // No state bound, or snapshot pre-dispatch (still pending) → empty.
+        if (cached_state_acct_.buf == nil || cached_state_acct_.valid == 0 ||
+            last_state_capacity_ == 0)
+            return out;
+
+        constexpr size_t kEntrySize = 136;  // matches kernel layout
+        const uint8_t* table = static_cast<const uint8_t*>(
+            [cached_state_acct_.buf contents]);
+        out.accounts.reserve(last_state_capacity_);
+        for (uint32_t slot = 0; slot < last_state_capacity_; ++slot) {
+            const uint8_t* e = table + size_t(slot) * kEntrySize;
+            uint32_t key_valid = 0;
+            std::memcpy(&key_valid, e + 20, 4);
+            if (key_valid == 0) continue;
+            HostStateAccount a{};
+            std::memcpy(a.address,      e,        20);
+            std::memcpy(&a.nonce,       e + 32,   8);
+            std::memcpy(a.balance,      e + 40,   32);
+            std::memcpy(a.code_hash,    e + 72,   32);
+            std::memcpy(a.storage_root, e + 104,  32);
+            // Code blob not rehydrated; caller's responsibility.
+            out.accounts.push_back(std::move(a));
+        }
+        return out;
+    }
+
 private:
     // Cached MTLBuffers reused across execute() calls. Each entry holds the
     // current allocation; we grow on demand and never shrink. Eliminates
@@ -290,6 +399,33 @@ private:
     CachedBuf cached_inputs_, cached_blob_, cached_outputs_, cached_outdata_;
     CachedBuf cached_mem_, cached_storage_, cached_stor_cnt_, cached_params_;
     CachedBuf cached_trans_, cached_trans_cnt_, cached_logs_, cached_log_cnt_, cached_ctx_;
+    // LP-108 Phase 5: optional state-aware bindings. cached_state_acct_ /
+    // _stor_ point at the GPU-resident hash table when the dispatch is
+    // state-aware; cached_code_dict_ holds the packed (addr→code) blob.
+    // For compatibility with legacy dispatches that don't pass state we
+    // bind 1-byte placeholders (Metal requires a non-nil buffer at every
+    // [[buffer(N)]] index referenced by the kernel; the kernel reads
+    // state_params->account_capacity == 0 to detect "no state bound").
+    CachedBuf cached_state_acct_, cached_state_stor_, cached_code_dict_, cached_state_params_;
+
+    // State snapshot bound for the next dispatch. set_state_snapshot()
+    // populates this; the next enqueue/execute consumes it (packing it
+    // into cached_state_acct_ + cached_code_dict_) and clears the
+    // pending flag. Subsequent dispatches without a fresh
+    // set_state_snapshot() bind zero-capacity stubs and the kernel
+    // falls back to CallNotSupported.
+    HostStateSnapshot pending_state_{};
+    bool              state_pending_ = false;
+
+    // Capacity of the most recently packed account table, in slots.
+    // `read_state_snapshot()` walks this many entries to recover the
+    // post-dispatch account state. 0 ⇒ no state was bound (or it was
+    // empty), so reads return an empty snapshot.
+    uint32_t          last_state_capacity_ = 0;
+
+    // CREATE2 batch entry point (independent kernel, separate buffer cache).
+    CachedBuf cached_c2_senders_, cached_c2_salts_, cached_c2_hashes_,
+              cached_c2_out_, cached_c2_params_;
 
     // Serializes access to the cached buffers and the command queue submission
     // for this instance. Different instances are independent. We hold the lock
@@ -583,9 +719,122 @@ private:
         id<MTLBuffer> buf_log_cnt   = ensure_buf(cached_log_cnt_, log_cnt_size, log_cnt_size);
         id<MTLBuffer> buf_ctx       = ensure_buf_with(cached_ctx_, ctx_size, &ctx, ctx_size);
 
+        // LP-108 Phase 5: state-aware bindings. When set_state_snapshot()
+        // has populated `pending_state_`, pack it into the kernel's hash
+        // tables here. Otherwise bind zero-capacity stubs and the kernel
+        // falls back to CallNotSupported on the CALL family.
+        struct StateParamsHost { uint32_t acct_cap, stor_cap, code_dict_present, _pad; };
+        StateParamsHost sp_host{0u, 0u, 0u, 0u};
+        id<MTLBuffer> buf_state_acct;
+        id<MTLBuffer> buf_state_stor;
+        id<MTLBuffer> buf_code_dict;
+
+        if (state_pending_ && !pending_state_.accounts.empty())
+        {
+            // Account table: FNV-1a 32-bit on the 20-byte BE address,
+            // capacity = next_pow2(2 * n) so load factor stays ≤ 50%.
+            // Layout matches MetalAccountEntry (gpu_hashtable.mm:36) byte-
+            // for-byte: 136 bytes per entry.
+            //   offset  0  key[20]
+            //   offset 20  key_valid u32
+            //   offset 24  _pad u32
+            //   offset 32  nonce u64       (8-byte alignment forces +4 gap)
+            //   offset 40  balance[4] u64
+            //   offset 72  code_hash[32]
+            //   offset 104 storage_root[32]
+            const auto& accts = pending_state_.accounts;
+            uint32_t cap = 1;
+            while (cap < accts.size() * 2 || cap < 8) cap <<= 1;
+            constexpr size_t kEntrySize = 136;
+            const size_t acct_bytes = size_t(cap) * kEntrySize;
+            buf_state_acct = ensure_buf(cached_state_acct_, acct_bytes, acct_bytes);
+            std::memset([buf_state_acct contents], 0, acct_bytes);
+            uint8_t* table = static_cast<uint8_t*>([buf_state_acct contents]);
+
+            auto fnv_addr = [&](const uint8_t* a) -> uint32_t {
+                uint32_t h = 0x811c9dc5u;
+                for (int i = 0; i < 20; ++i) { h ^= a[i]; h *= 0x01000193u; }
+                return h & (cap - 1);
+            };
+
+            for (const auto& a : accts) {
+                uint32_t slot = fnv_addr(a.address);
+                for (uint32_t probe = 0; probe < cap; ++probe) {
+                    uint32_t idx = (slot + probe) & (cap - 1);
+                    uint8_t* e = table + size_t(idx) * kEntrySize;
+                    uint32_t* key_valid = reinterpret_cast<uint32_t*>(e + 20);
+                    if (*key_valid == 0u) {
+                        std::memcpy(e,        a.address,        20);
+                        *key_valid = 1u;
+                        // _pad u32 at offset 24, padding gap 28..31 (memset=0).
+                        std::memcpy(e + 32,  &a.nonce,           8);
+                        std::memcpy(e + 40,   a.balance,        32);
+                        std::memcpy(e + 72,   a.code_hash,      32);
+                        std::memcpy(e + 104,  a.storage_root,   32);
+                        break;
+                    }
+                }
+            }
+
+            // Code dictionary: u32 count + count × {addr[20], code_offset u32,
+            // code_size u32} + raw code bytes. count == 0 means no contract
+            // code packed; the kernel treats every CALL target as EOA.
+            uint32_t code_count = 0;
+            size_t code_total = 0;
+            for (const auto& a : accts) {
+                if (!a.code.empty()) { ++code_count; code_total += a.code.size(); }
+            }
+            const size_t hdr_bytes = 4 + size_t(code_count) * 28;
+            const size_t dict_bytes = std::max<size_t>(4, hdr_bytes + code_total);
+            buf_code_dict = ensure_buf(cached_code_dict_, dict_bytes, dict_bytes);
+            std::memset([buf_code_dict contents], 0, dict_bytes);
+            uint8_t* d = static_cast<uint8_t*>([buf_code_dict contents]);
+            std::memcpy(d, &code_count, 4);
+            uint32_t code_off = static_cast<uint32_t>(hdr_bytes);
+            uint32_t entry_idx = 0;
+            for (const auto& a : accts) {
+                if (a.code.empty()) continue;
+                uint8_t* e = d + 4 + size_t(entry_idx) * 28;
+                std::memcpy(e, a.address, 20);
+                std::memcpy(e + 20, &code_off, 4);
+                uint32_t sz = static_cast<uint32_t>(a.code.size());
+                std::memcpy(e + 24, &sz, 4);
+                std::memcpy(d + code_off, a.code.data(), a.code.size());
+                code_off += sz;
+                ++entry_idx;
+            }
+
+            // Storage table not populated yet — same zero stub for now.
+            buf_state_stor = ensure_buf(cached_state_stor_, 1, 1);
+
+            sp_host.acct_cap = cap;
+            sp_host.stor_cap = 0u;
+            sp_host.code_dict_present = (code_count > 0) ? 1u : 0u;
+
+            // Track for read_state_snapshot().
+            last_state_capacity_ = cap;
+
+            // Snapshot consumed; future dispatches without a fresh setter
+            // call must explicitly re-arm via set_state_snapshot().
+            state_pending_ = false;
+        }
+        else
+        {
+            buf_state_acct = ensure_buf(cached_state_acct_, 1, 1);
+            buf_state_stor = ensure_buf(cached_state_stor_, 1, 1);
+            buf_code_dict  = ensure_buf(cached_code_dict_,  4, 4);  // count=0 prefix
+            last_state_capacity_ = 0;
+        }
+
+        id<MTLBuffer> buf_state_params = ensure_buf_with(cached_state_params_,
+                                                         sizeof(StateParamsHost),
+                                                         &sp_host,
+                                                         sizeof(StateParamsHost));
+
         if (!buf_inputs || !buf_blob || !buf_outputs || !buf_outdata ||
             !buf_mem || !buf_storage || !buf_stor_cnt || !buf_params ||
-            !buf_trans || !buf_trans_cnt || !buf_logs || !buf_log_cnt || !buf_ctx)
+            !buf_trans || !buf_trans_cnt || !buf_logs || !buf_log_cnt || !buf_ctx ||
+            !buf_state_acct || !buf_state_stor || !buf_code_dict || !buf_state_params)
             throw std::runtime_error("Metal buffer allocation failed");
 
         // Zero the per-batch GPU buffers before the kernel runs. Bytes
@@ -604,19 +853,23 @@ private:
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
 
         [enc setComputePipelineState:pipeline];
-        [enc setBuffer:buf_inputs    offset:0 atIndex:0];
-        [enc setBuffer:buf_blob      offset:0 atIndex:1];
-        [enc setBuffer:buf_outputs   offset:0 atIndex:2];
-        [enc setBuffer:buf_outdata   offset:0 atIndex:3];
-        [enc setBuffer:buf_mem       offset:0 atIndex:4];
-        [enc setBuffer:buf_storage   offset:0 atIndex:5];
-        [enc setBuffer:buf_stor_cnt  offset:0 atIndex:6];
-        [enc setBuffer:buf_params    offset:0 atIndex:7];
-        [enc setBuffer:buf_trans     offset:0 atIndex:8];
-        [enc setBuffer:buf_trans_cnt offset:0 atIndex:9];
-        [enc setBuffer:buf_logs      offset:0 atIndex:10];
-        [enc setBuffer:buf_log_cnt   offset:0 atIndex:11];
-        [enc setBuffer:buf_ctx       offset:0 atIndex:12];
+        [enc setBuffer:buf_inputs        offset:0 atIndex:0];
+        [enc setBuffer:buf_blob          offset:0 atIndex:1];
+        [enc setBuffer:buf_outputs       offset:0 atIndex:2];
+        [enc setBuffer:buf_outdata       offset:0 atIndex:3];
+        [enc setBuffer:buf_mem           offset:0 atIndex:4];
+        [enc setBuffer:buf_storage       offset:0 atIndex:5];
+        [enc setBuffer:buf_stor_cnt      offset:0 atIndex:6];
+        [enc setBuffer:buf_params        offset:0 atIndex:7];
+        [enc setBuffer:buf_trans         offset:0 atIndex:8];
+        [enc setBuffer:buf_trans_cnt     offset:0 atIndex:9];
+        [enc setBuffer:buf_logs          offset:0 atIndex:10];
+        [enc setBuffer:buf_log_cnt       offset:0 atIndex:11];
+        [enc setBuffer:buf_ctx           offset:0 atIndex:12];
+        [enc setBuffer:buf_state_acct    offset:0 atIndex:13];
+        [enc setBuffer:buf_state_stor    offset:0 atIndex:14];
+        [enc setBuffer:buf_code_dict     offset:0 atIndex:15];
+        [enc setBuffer:buf_state_params  offset:0 atIndex:16];
 
         // grid = num_txs threads, threadgroup sized to pipeline's max.
         NSUInteger tpg = pipeline.maxTotalThreadsPerThreadgroup;
@@ -737,6 +990,7 @@ private:
     id<MTLDevice> device_;
     id<MTLCommandQueue> queue_;
     id<MTLComputePipelineState> pipeline_v1_;
+    id<MTLComputePipelineState> pipeline_create2_;
     std::string device_name_str_;
 };
 
@@ -822,8 +1076,21 @@ std::unique_ptr<EvmKernelHost> EvmKernelHost::create()
         if (!pipeline_v1)
             return nullptr;
 
+        // CREATE2 batch entry point lives in the same library; missing
+        // pipeline is non-fatal (older .metallib in caches), but we always
+        // try the local-source compile so freshly-built hosts see it.
+        id<MTLComputePipelineState> pipeline_create2 = nil;
+        id<MTLFunction> func_create2 =
+            [lib_v1 newFunctionWithName:@"cevm_create2_address_batch"];
+        if (func_create2)
+        {
+            NSError* err2 = nil;
+            pipeline_create2 =
+                [device newComputePipelineStateWithFunction:func_create2 error:&err2];
+        }
+
         return std::make_unique<EvmKernelHostMetal>(
-            device, queue, pipeline_v1, [device name]);
+            device, queue, pipeline_v1, pipeline_create2, [device name]);
     }
 }
 

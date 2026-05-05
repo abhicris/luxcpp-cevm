@@ -26,6 +26,7 @@
 namespace evm::gpu
 {
 
+
 /// Execution backend selection.
 enum class Backend : uint8_t
 {
@@ -59,6 +60,26 @@ struct BlockContext
     uint8_t  coinbase[20];              ///< miner address (COINBASE)
     uint8_t  blob_hashes[8][32];        ///< EIP-4844 versioned hashes
     uint32_t num_blob_hashes;           ///< 0..8
+};
+
+/// Caller-provided account snapshot. Mirrors the kernel-side
+/// HostStateAccount layout but lives in the dispatch namespace so callers
+/// that import gpu_dispatch.hpp don't have to pull in the kernel header.
+/// The dispatcher converts these to kernel::HostStateAccount when
+/// forwarding to a kernel host (Metal / CUDA) via set_state_snapshot.
+struct StateAccount
+{
+    uint8_t              address[20]      = {};
+    uint64_t             nonce            = 0;
+    uint64_t             balance[4]       = {};
+    std::vector<uint8_t> code;
+    uint8_t              code_hash[32]    = {};
+    uint8_t              storage_root[32] = {};
+};
+
+struct StateSnapshot
+{
+    std::vector<StateAccount> accounts;
 };
 
 /// Configuration for the GPU execution engine.
@@ -106,6 +127,14 @@ struct Config
     /// dispatcher's pre-v0.26 behaviour where chain-id/timestamp/etc. all
     /// resolved to zero. Populated by callers that own a real block header.
     BlockContext block_context = {};
+
+    /// Caller-supplied state snapshot. When non-empty, the dispatcher
+    /// hands it to the kernel host (Metal / CUDA) via set_state_snapshot
+    /// before dispatch so the GPU CALL/CREATE path can resolve account
+    /// nonces, balances, and code without a host trampoline. Empty (the
+    /// default) preserves pre-v6 behaviour: kernel returns CallNotSupported
+    /// on CALL/CREATE and the dispatcher falls back to cevm CPU.
+    StateSnapshot state_snapshot = {};
 };
 
 /// Per-tx execution status. Mirrors kernel::TxStatus so all backends

@@ -339,6 +339,52 @@ static TxStatus convert_status(kernel::TxStatus s)
     return TxStatus::Error;
 }
 
+/// Convert the dispatch-layer StateSnapshot to the kernel host's snapshot
+/// type. Both carry the same fields (address, nonce, balance limbs, code,
+/// code_hash, storage_root); the kernel namespace is just where the GPU
+/// host expects them. Code is moved by copy so the caller can drop the
+/// dispatcher Config after this call.
+static kernel::HostStateSnapshot to_kernel_state_snapshot(const StateSnapshot& s)
+{
+    kernel::HostStateSnapshot k;
+    k.accounts.reserve(s.accounts.size());
+    for (const auto& src : s.accounts)
+    {
+        kernel::HostStateAccount dst;
+        std::memcpy(dst.address, src.address, 20);
+        dst.nonce = src.nonce;
+        for (int i = 0; i < 4; ++i) dst.balance[i] = src.balance[i];
+        dst.code = src.code;
+        std::memcpy(dst.code_hash, src.code_hash, 32);
+        std::memcpy(dst.storage_root, src.storage_root, 32);
+        k.accounts.push_back(std::move(dst));
+    }
+    return k;
+}
+
+#ifdef EVM_CUDA
+/// Same converter targeted at the CUDA host's snapshot type. The CUDA
+/// header carries an identically-shaped HostStateSnapshot in its own
+/// namespace; both copies must stay byte-equivalent.
+static cuda::HostStateSnapshot to_cuda_state_snapshot(const StateSnapshot& s)
+{
+    cuda::HostStateSnapshot k;
+    k.accounts.reserve(s.accounts.size());
+    for (const auto& src : s.accounts)
+    {
+        cuda::HostStateAccount dst;
+        std::memcpy(dst.address, src.address, 20);
+        dst.nonce = src.nonce;
+        for (int i = 0; i < 4; ++i) dst.balance[i] = src.balance[i];
+        dst.code = src.code;
+        std::memcpy(dst.code_hash, src.code_hash, 32);
+        std::memcpy(dst.storage_root, src.storage_root, 32);
+        k.accounts.push_back(std::move(dst));
+    }
+    return k;
+}
+#endif  // EVM_CUDA
+
 /// Convert a dispatch-layer BlockContext into the kernel's BlockContext.
 /// Both layouts carry the same logical fields; only the address-shaped
 /// members (`origin`, `coinbase`) differ in width — the dispatcher's wire
@@ -400,9 +446,16 @@ static BlockResult execute_kernel_cpu(const Config& cfg,
 
     auto t0 = std::chrono::high_resolution_clock::now();
 
+    // Build the CPU exec options once (block ctx + state snapshot). The
+    // kernel CPU interpreter reads these directly; an empty snapshot leaves
+    // the CALL trampoline returning CallNotSupported (legacy behaviour).
+    kernel::CpuExecOptions cpu_opts;
+    cpu_opts.block_ctx = to_kernel_block_ctx(cfg.block_context);
+    cpu_opts.state     = to_kernel_state_snapshot(cfg.state_snapshot);
+
     auto run_one = [&](size_t i) {
         auto kt = to_kernel_tx(txs[i], cfg);
-        auto r  = kernel::execute_cpu(kt);
+        auto r  = kernel::execute_cpu(kt, cpu_opts);
         br.gas_used[i]  = r.gas_used;
         br.status[i]    = convert_status(r.status);
         br.output[i]    = std::move(r.output);
@@ -650,6 +703,14 @@ static BlockResult run_metal(const Config& config,
         {
             auto host_txs = to_host_transactions(txs, config);
             const auto kctx = to_kernel_block_ctx(config.block_context);
+            // V6: bind caller-supplied state so OP_CALL / OP_CREATE can
+            // resolve target nonce / balance / code on the GPU. Empty
+            // snapshot preserves the legacy CallNotSupported fallback.
+            if (!config.state_snapshot.accounts.empty())
+            {
+                engine->set_state_snapshot(
+                    to_kernel_state_snapshot(config.state_snapshot));
+            }
             auto t0 = std::chrono::high_resolution_clock::now();
             // LP-108: removed the V2/V1 fork. V2 always wrote
             // status=NEEDS_V1_RETRY and the host re-ran V1, so the V2
@@ -736,6 +797,12 @@ static BlockResult run_cuda(const Config& config,
         auto engine = cuda::EvmKernel::create();
         if (engine)
         {
+            // V6: bind caller-supplied state for CALL/CREATE before dispatch.
+            if (!config.state_snapshot.accounts.empty())
+            {
+                engine->set_state_snapshot(
+                    to_cuda_state_snapshot(config.state_snapshot));
+            }
             std::vector<cuda::HostTransaction> host_txs;
             host_txs.reserve(txs.size());
             for (const auto& tx : txs)

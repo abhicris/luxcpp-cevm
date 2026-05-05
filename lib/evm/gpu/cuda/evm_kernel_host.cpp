@@ -32,7 +32,17 @@ extern "C" cudaError_t evm_cuda_evm_execute_launch(
     void*        d_mem_pool,
     void*        d_storage_pool,
     void*        d_storage_counts,
+    void*        d_transient_pool,
+    void*        d_transient_counts,
+    void*        d_log_pool,
+    void*        d_log_counts,
+    const void*  d_block_ctx,
     const void*  d_params,
+    // LP-108 Phase 5 state-aware bindings (may be null for legacy dispatch).
+    const void*  d_account_table,
+    const void*  d_storage_state,
+    const void*  d_code_dict,
+    const void*  d_state_params,
     unsigned int num_txs,
     cudaStream_t stream);
 
@@ -79,6 +89,10 @@ public:
         if (d_storage_pool_)   cudaFree(d_storage_pool_);
         if (d_storage_counts_) cudaFree(d_storage_counts_);
         if (d_params_)         cudaFree(d_params_);
+        if (d_state_acct_)     cudaFree(d_state_acct_);
+        if (d_state_stor_)     cudaFree(d_state_stor_);
+        if (d_code_dict_)      cudaFree(d_code_dict_);
+        if (d_state_params_)   cudaFree(d_state_params_);
         if (stream_)           cudaStreamDestroy(stream_);
     }
 
@@ -154,6 +168,13 @@ public:
                                      * sizeof(StorageEntry);
         const size_t storage_count_size = num_txs * sizeof(uint32_t);
         const size_t params_size   = sizeof(uint32_t);
+        // LP-108 Phase 5 state-aware bindings (mirror Metal evm_kernel_host.mm:
+        // 722-832). When set_state_snapshot() has populated `pending_state_`,
+        // pack the accounts into a power-of-two FNV-1a + linear-probe hash
+        // table and bundle contract code into the code dictionary. Otherwise
+        // bind 1-byte / 4-byte zero stubs so the kernel sees account_capacity
+        // == 0 and falls back to CallNotSupported on code-bearing targets.
+        const size_t state_params_size = sizeof(uint32_t) * 4;  // StateTableParams
 
         ensure_capacity(d_inputs_,         cap_inputs_,         input_size);
         ensure_capacity(d_blob_,           cap_blob_,           total_blob);
@@ -163,6 +184,110 @@ public:
         ensure_capacity(d_storage_pool_,   cap_storage_pool_,   storage_size);
         ensure_capacity(d_storage_counts_, cap_storage_counts_, storage_count_size);
         ensure_capacity(d_params_,         cap_params_,         params_size);
+        ensure_capacity(d_state_params_,   cap_state_params_,   state_params_size);
+
+        // -- Pack state snapshot (or bind zero stubs) -------------------------
+        // Layout matches Metal `MetalAccountEntry` (gpu_hashtable.mm:36) byte-
+        // for-byte: 136 bytes per entry.
+        //   offset  0  key[20]
+        //   offset 20  key_valid u32
+        //   offset 24  _pad u32
+        //   offset 32  nonce u64       (8-byte alignment forces +4 gap at 28)
+        //   offset 40  balance[4] u64
+        //   offset 72  code_hash[32]
+        //   offset 104 storage_root[32]
+        // Capacity = next_pow2(2 * n) clamped to >= 8 so load factor ≤ 50%.
+        constexpr size_t kEntrySize = 136;
+
+        // StateTableParams wire layout (mirrors evm_kernel.cu's struct).
+        struct StateParamsHost { uint32_t acct_cap, stor_cap, code_dict_present, _pad; };
+        StateParamsHost sp_host{0u, 0u, 0u, 0u};
+
+        std::vector<uint8_t> acct_table_host;
+        std::vector<uint8_t> code_dict_host;
+        size_t state_acct_bytes = 1;  // zero stub
+        size_t state_stor_bytes = 1;  // zero stub (storage table not packed yet)
+        size_t code_dict_bytes  = 4;  // zero stub: u32 count = 0
+
+        if (state_pending_ && !pending_state_.accounts.empty())
+        {
+            const auto& accts = pending_state_.accounts;
+            uint32_t cap = 1;
+            while (cap < accts.size() * 2 || cap < 8) cap <<= 1;
+            const size_t acct_bytes = size_t(cap) * kEntrySize;
+            acct_table_host.assign(acct_bytes, 0);
+            uint8_t* table = acct_table_host.data();
+
+            auto fnv_addr = [&](const uint8_t* a) -> uint32_t {
+                uint32_t h = 0x811c9dc5u;
+                for (int i = 0; i < 20; ++i) { h ^= a[i]; h *= 0x01000193u; }
+                return h & (cap - 1);
+            };
+
+            for (const auto& a : accts) {
+                uint32_t slot = fnv_addr(a.address);
+                for (uint32_t probe = 0; probe < cap; ++probe) {
+                    uint32_t idx = (slot + probe) & (cap - 1);
+                    uint8_t* e = table + size_t(idx) * kEntrySize;
+                    uint32_t key_valid = 0;
+                    std::memcpy(&key_valid, e + 20, 4);
+                    if (key_valid == 0u) {
+                        std::memcpy(e,        a.address,        20);
+                        const uint32_t one = 1u;
+                        std::memcpy(e + 20,  &one,              4);
+                        // _pad u32 at offset 24, padding gap 28..31 (already 0).
+                        std::memcpy(e + 32,  &a.nonce,           8);
+                        std::memcpy(e + 40,   a.balance,        32);
+                        std::memcpy(e + 72,   a.code_hash,      32);
+                        std::memcpy(e + 104,  a.storage_root,   32);
+                        break;
+                    }
+                }
+            }
+
+            // Code dictionary: u32 count + count × {addr[20], code_offset u32,
+            // code_size u32} + raw code bytes contiguous. count == 0 means no
+            // contract code packed; the kernel treats every CALL target as EOA.
+            uint32_t code_count = 0;
+            size_t code_total = 0;
+            for (const auto& a : accts) {
+                if (!a.code.empty()) { ++code_count; code_total += a.code.size(); }
+            }
+            const size_t hdr_bytes = 4 + size_t(code_count) * 28;
+            const size_t dict_bytes = std::max<size_t>(4, hdr_bytes + code_total);
+            code_dict_host.assign(dict_bytes, 0);
+            uint8_t* d = code_dict_host.data();
+            std::memcpy(d, &code_count, 4);
+            uint32_t code_off = static_cast<uint32_t>(hdr_bytes);
+            uint32_t entry_idx = 0;
+            for (const auto& a : accts) {
+                if (a.code.empty()) continue;
+                uint8_t* e = d + 4 + size_t(entry_idx) * 28;
+                std::memcpy(e, a.address, 20);
+                std::memcpy(e + 20, &code_off, 4);
+                uint32_t sz = static_cast<uint32_t>(a.code.size());
+                std::memcpy(e + 24, &sz, 4);
+                std::memcpy(d + code_off, a.code.data(), a.code.size());
+                code_off += sz;
+                ++entry_idx;
+            }
+
+            sp_host.acct_cap          = cap;
+            sp_host.stor_cap          = 0u;  // storage table not packed yet
+            sp_host.code_dict_present = (code_count > 0) ? 1u : 0u;
+
+            state_acct_bytes = acct_bytes;
+            code_dict_bytes  = dict_bytes;
+            // state_stor_bytes stays 1 (zero stub).
+
+            // Snapshot consumed; future dispatches without a fresh setter
+            // call must explicitly re-arm via set_state_snapshot().
+            state_pending_ = false;
+        }
+
+        ensure_capacity(d_state_acct_, cap_state_acct_, state_acct_bytes);
+        ensure_capacity(d_state_stor_, cap_state_stor_, state_stor_bytes);
+        ensure_capacity(d_code_dict_,  cap_code_dict_,  code_dict_bytes);
 
         // -- H2D copies -------------------------------------------------------
         cuda_check(cudaMemcpyAsync(d_inputs_, inputs.data(), input_size,
@@ -177,16 +302,53 @@ public:
         cuda_check(cudaMemsetAsync(d_outputs_, 0, output_size, stream_),
                    "memset outputs");
 
+        if (!acct_table_host.empty()) {
+            cuda_check(cudaMemcpyAsync(d_state_acct_, acct_table_host.data(),
+                                       acct_table_host.size(),
+                                       cudaMemcpyHostToDevice, stream_),
+                       "H2D state_acct");
+        } else {
+            cuda_check(cudaMemsetAsync(d_state_acct_, 0, state_acct_bytes, stream_),
+                       "memset state_acct");
+        }
+        // Storage state table not yet populated — zero-fill the stub byte.
+        cuda_check(cudaMemsetAsync(d_state_stor_, 0, state_stor_bytes, stream_),
+                   "memset state_stor");
+        if (!code_dict_host.empty()) {
+            cuda_check(cudaMemcpyAsync(d_code_dict_, code_dict_host.data(),
+                                       code_dict_host.size(),
+                                       cudaMemcpyHostToDevice, stream_),
+                       "H2D code_dict");
+        } else {
+            cuda_check(cudaMemsetAsync(d_code_dict_, 0, code_dict_bytes, stream_),
+                       "memset code_dict");
+        }
+        cuda_check(cudaMemcpyAsync(d_state_params_, &sp_host, state_params_size,
+                                   cudaMemcpyHostToDevice, stream_),
+                   "H2D state_params");
+
         const uint32_t num_txs_u32 = static_cast<uint32_t>(num_txs);
         cuda_check(cudaMemcpyAsync(d_params_, &num_txs_u32, params_size,
                                    cudaMemcpyHostToDevice, stream_),
                    "H2D params");
 
         // -- Launch -----------------------------------------------------------
+        // transient/log/block_ctx are not yet plumbed from the HostTransaction
+        // payload — pass nullptr (the kernel guards each access with a null
+        // check). The state-aware buffers are bound as zero stubs so the
+        // CALL trampoline takes the CallNotSupported path for code-bearing
+        // targets, matching the Metal kernel's stub behaviour.
         cuda_check(evm_cuda_evm_execute_launch(
                        d_inputs_, d_blob_, d_outputs_, d_out_data_,
                        d_mem_pool_, d_storage_pool_, d_storage_counts_,
-                       d_params_, num_txs_u32, stream_),
+                       /*transient_pool*/   nullptr,
+                       /*transient_counts*/ nullptr,
+                       /*log_pool*/         nullptr,
+                       /*log_counts*/       nullptr,
+                       /*block_ctx*/        nullptr,
+                       d_params_,
+                       d_state_acct_, d_state_stor_, d_code_dict_, d_state_params_,
+                       num_txs_u32, stream_),
                    "evm_execute launch");
 
         // -- D2H copies + sync ------------------------------------------------
@@ -232,6 +394,12 @@ public:
         return results;
     }
 
+    void set_state_snapshot(const HostStateSnapshot& state) override
+    {
+        pending_state_ = state;
+        state_pending_ = true;
+    }
+
 private:
     void ensure_capacity(void*& ptr, size_t& cap, size_t needed)
     {
@@ -254,6 +422,23 @@ private:
     void* d_storage_pool_   = nullptr; size_t cap_storage_pool_   = 0;
     void* d_storage_counts_ = nullptr; size_t cap_storage_counts_ = 0;
     void* d_params_         = nullptr; size_t cap_params_         = 0;
+    // LP-108 Phase 5 state-aware bindings. cached_state_acct_ / _stor_ point
+    // at the GPU-resident hash table when the dispatch is state-aware;
+    // d_code_dict_ holds the packed (addr→code) blob. For dispatches without
+    // a bound snapshot, all four buffers are zero stubs (1-byte / 4-byte) and
+    // d_state_params_ has account_capacity == 0 so the kernel skips lookups.
+    void* d_state_acct_     = nullptr; size_t cap_state_acct_     = 0;
+    void* d_state_stor_     = nullptr; size_t cap_state_stor_     = 0;
+    void* d_code_dict_      = nullptr; size_t cap_code_dict_      = 0;
+    void* d_state_params_   = nullptr; size_t cap_state_params_   = 0;
+
+    // State snapshot bound for the next dispatch. set_state_snapshot()
+    // populates this; the next execute() call consumes it (packing it
+    // into d_state_acct_ + d_code_dict_) and clears the pending flag.
+    // Subsequent dispatches without a fresh set_state_snapshot() bind
+    // zero-capacity stubs and the kernel falls back to CallNotSupported.
+    HostStateSnapshot pending_state_{};
+    bool              state_pending_ = false;
 };
 
 // -- Factory + availability ---------------------------------------------------

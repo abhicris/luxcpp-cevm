@@ -10,6 +10,9 @@
 
 #include "gpu_dispatch.hpp"
 #include "parallel_engine.hpp"
+#ifdef __APPLE__
+#include "kernel/evm_kernel_host.hpp"
+#endif
 #include <evmc/evmc.hpp>
 
 #include <algorithm>
@@ -181,6 +184,89 @@ std::vector<evm::gpu::EvmTransaction> generate_transfers(uint32_t num_txs)
     return txs;
 }
 
+#ifdef __APPLE__
+/// Convert the bench's evmc-style EvmTransaction list into the kernel
+/// HostTransaction layout the production V1 EvmKernelHost consumes.
+/// Uses the same packing convention as gpu_dispatch.cpp::to_kernel_tx
+/// (limb 0 = low; address byte 19 = LSB of caller/address).
+std::vector<evm::gpu::kernel::HostTransaction>
+to_kernel_host_txs(const std::vector<evm::gpu::EvmTransaction>& txs)
+{
+    using evm::gpu::kernel::HostTransaction;
+    using evm::gpu::kernel::uint256;
+
+    auto pack_addr = [](uint256& dst, const evmc::address& addr) {
+        std::memset(&dst, 0, sizeof(dst));
+        auto* limbs = reinterpret_cast<uint64_t*>(&dst);
+        for (int b = 0; b < 20; ++b)
+        {
+            int pos_from_right = 19 - b;
+            int limb = pos_from_right / 8;
+            int shift = (pos_from_right % 8) * 8;
+            limbs[limb] |= static_cast<uint64_t>(addr.bytes[b]) << shift;
+        }
+    };
+    auto pack_u256_be = [](uint256& dst, const evmc::uint256be& v) {
+        std::memset(&dst, 0, sizeof(dst));
+        auto* limbs = reinterpret_cast<uint64_t*>(&dst);
+        for (int b = 0; b < 32; ++b)
+        {
+            int pos_from_right = 31 - b;
+            int limb = pos_from_right / 8;
+            int shift = (pos_from_right % 8) * 8;
+            limbs[limb] |= static_cast<uint64_t>(v.bytes[b]) << shift;
+        }
+    };
+
+    std::vector<HostTransaction> out;
+    out.reserve(txs.size());
+    for (const auto& tx : txs)
+    {
+        HostTransaction h;
+        h.code = tx.code;
+        h.gas_limit = static_cast<uint64_t>(tx.msg.gas);
+        pack_addr(h.caller, tx.msg.sender);
+        pack_addr(h.address, tx.msg.recipient);
+        pack_u256_be(h.value, tx.msg.value);
+        out.push_back(std::move(h));
+    }
+    return out;
+}
+
+/// Build a HostStateSnapshot covering every unique sender + recipient in
+/// the batch, each with a balance large enough to cover the value transfer
+/// plus gas. This forces the GPU through the full state-aware path so the
+/// bench reports throughput INCLUDING account hash-table lookup overhead.
+evm::gpu::kernel::HostStateSnapshot
+build_state_snapshot(const std::vector<evm::gpu::EvmTransaction>& txs)
+{
+    using evm::gpu::kernel::HostStateAccount;
+    using evm::gpu::kernel::HostStateSnapshot;
+
+    HostStateSnapshot snap;
+    auto seen = [&](const uint8_t* addr) -> bool {
+        for (const auto& a : snap.accounts)
+            if (std::memcmp(a.address, addr, 20) == 0) return true;
+        return false;
+    };
+    auto add = [&](const evmc::address& addr) {
+        if (seen(addr.bytes)) return;
+        HostStateAccount a;
+        std::memcpy(a.address, addr.bytes, 20);
+        a.nonce = 0;
+        a.balance[0] = ~uint64_t{0} >> 1;  // generous: covers gas + value
+        snap.accounts.push_back(std::move(a));
+    };
+    snap.accounts.reserve(txs.size() * 2);
+    for (const auto& tx : txs)
+    {
+        add(tx.msg.sender);
+        add(tx.msg.recipient);
+    }
+    return snap;
+}
+#endif  // __APPLE__
+
 struct RunStats
 {
     double mean_ms;
@@ -306,9 +392,71 @@ int main(int argc, char* argv[])
     std::snprintf(parN_label, sizeof(parN_label), "CPU Parallel (%uT)", hw_threads);
     print_row(parN_label, parN_stats, seq_stats.mean_ms);
 
-    // GPU placeholder
+#ifdef __APPLE__
+    // --- GPU Metal V1 EvmKernelHost (no state snapshot) ---
+    {
+        auto engine = evm::gpu::kernel::EvmKernelHost::create();
+        if (!engine)
+        {
+            std::printf("%-22s| %-14s| %-14s| %s\n",
+                "GPU Metal", "unavailable", "--", "--");
+        }
+        else
+        {
+            auto host_txs = to_kernel_host_txs(txs);
+            evm::gpu::kernel::BlockContext block_ctx{};
+            block_ctx.gas_limit = 30'000'000;
+            block_ctx.number = 1;
+            block_ctx.timestamp = 1700000000;
+            block_ctx.chain_id = 1;
+
+            // Warm-up dispatch (first GPU run pays one-time pipeline
+            // compile / buffer-cache cost; bench reports steady state).
+            (void)engine->execute(host_txs, block_ctx);
+
+            std::vector<double> gpu_times;
+            gpu_times.reserve(num_runs);
+            for (uint32_t r = 0; r < num_runs; ++r)
+            {
+                auto t0 = std::chrono::high_resolution_clock::now();
+                auto results = engine->execute(host_txs, block_ctx);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                (void)results;
+                gpu_times.push_back(
+                    std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
+            auto gpu_stats = compute_stats(gpu_times, total_gas);
+
+            char gpu_label[64];
+            std::snprintf(gpu_label, sizeof(gpu_label), "GPU Metal (%s)",
+                engine->device_name() ? engine->device_name() : "?");
+            print_row(gpu_label, gpu_stats, seq_stats.mean_ms);
+
+            // --- GPU Metal V1 with state snapshot (full state-aware path) ---
+            auto snap = build_state_snapshot(txs);
+            engine->set_state_snapshot(snap);
+            // Warm-up with snapshot bound.
+            (void)engine->execute(host_txs, block_ctx);
+
+            std::vector<double> gpu_state_times;
+            gpu_state_times.reserve(num_runs);
+            for (uint32_t r = 0; r < num_runs; ++r)
+            {
+                auto t0 = std::chrono::high_resolution_clock::now();
+                auto results = engine->execute(host_txs, block_ctx);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                (void)results;
+                gpu_state_times.push_back(
+                    std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
+            auto gpu_state_stats = compute_stats(gpu_state_times, total_gas);
+            print_row("GPU + state snapshot", gpu_state_stats, seq_stats.mean_ms);
+        }
+    }
+#else
     std::printf("%-22s| %-14s| %-14s| %s\n",
-        "GPU (pending)", "--", "--", "--");
+        "GPU Metal", "Apple-only", "--", "--");
+#endif
 
     std::printf("\n");
     return 0;

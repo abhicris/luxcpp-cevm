@@ -122,6 +122,27 @@ struct TxResult
     std::vector<uint8_t>  output;
 };
 
+/// Snapshot of the touched account / storage state for a batch.
+///
+/// Mirrors evm::gpu::kernel::HostStateAccount / HostStateSnapshot in the
+/// Metal host header. Convention: `address` is canonical 20-byte BE,
+/// `balance` is little-endian limbs (w[0] = low). Empty `code` means EOA.
+/// Multiple accounts with the same address are rejected at pack time.
+struct HostStateAccount
+{
+    uint8_t              address[20]      = {};
+    uint64_t             nonce            = 0;
+    uint64_t             balance[4]       = {};
+    std::vector<uint8_t> code;
+    uint8_t              code_hash[32]    = {};
+    uint8_t              storage_root[32] = {};
+};
+
+struct HostStateSnapshot
+{
+    std::vector<HostStateAccount> accounts;
+};
+
 // -- Availability check -------------------------------------------------------
 
 /// Returns true once nvcc has compiled the .cu kernel and CUDA reports a
@@ -148,6 +169,18 @@ public:
 
     /// Get the CUDA device name (e.g. "NVIDIA H100 PCIe").
     virtual const char* device_name() const = 0;
+
+    /// Bind a state snapshot for the next dispatch. The host packs the
+    /// accounts into the kernel's hash table (FNV-1a with linear-probe,
+    /// power-of-two capacity = next_pow2(2 * accounts.size()) clamped to
+    /// >= 8) and writes the contract code into the code dictionary.
+    /// Layout matches the Metal path byte-for-byte. Empty snapshot
+    /// (default) leaves the kernel falling back to CallNotSupported on
+    /// CALL/CREATE.
+    ///
+    /// Snapshot lifetime: copied into the host's internal cache. Safe
+    /// to discard after this call returns.
+    virtual void set_state_snapshot(const HostStateSnapshot& state) = 0;
 
 protected:
     EvmKernel() = default;

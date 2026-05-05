@@ -153,6 +153,7 @@ if(LUXCPP_GPU_FOUND)
 endif()
 target_include_directories(evm-gpu PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../>
     $<BUILD_INTERFACE:${include_dir}>
 )
 _luxcpp_evm_apply_coverage(evm-gpu)
@@ -511,6 +512,25 @@ if(APPLE)
     target_link_libraries(evm-bench-kernel PRIVATE evm-kernel-metal)
     _luxcpp_evm_apply_coverage(evm-kernel-metal)
 
+    # LP-108 Phase 5 CALL stub smoke test. Exercises the new OP_CALL
+    # signature + Frame stack + state buffers in isolation, bypassing
+    # cevm_precompiles (which has an unrelated pre-existing build break
+    # in lib/cevm_precompiles/pairing/bn254/utils.hpp:10 from the canonical
+    # crypto migration). Removed once parity_test is buildable again.
+    # Compile keccak.c directly to avoid linking cevm::precompiles, which
+    # currently fails to build because of an unrelated bn254/utils.hpp
+    # break (see comment above). The test only needs keccak256 as the
+    # CREATE2 / CREATE oracle, so we self-source the one C TU.
+    add_executable(evm-test-call-stub
+        gpu/kernel/test_call_stub.cpp
+        ${CMAKE_SOURCE_DIR}/lib/cevm_precompiles/keccak.c
+    )
+    target_include_directories(evm-test-call-stub PRIVATE
+        ${CMAKE_SOURCE_DIR}/lib
+    )
+    target_compile_features(evm-test-call-stub PRIVATE cxx_std_20)
+    target_link_libraries(evm-test-call-stub PRIVATE evm-kernel-metal evm-kernel)
+
     # GPU-native state: persistent buffer pool + hash table
     add_library(evm-gpu-state STATIC
         gpu/persistent_pool.mm
@@ -587,6 +607,33 @@ if(APPLE)
     target_include_directories(metal-host-test PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
+        $<BUILD_INTERFACE:${include_dir}>
+    )
+
+    # CREATE2 address-derivation KAT: GPU kernel vs. CPU oracle, byte-equal
+    # for 100 random tuples + EIP-1014 canonical vector. Self-contained
+    # (same idiom as metal-host-test). We compile keccak.c + the host .mm
+    # directly into the test rather than linking the cevm::precompiles or
+    # `evm` static archives — both transitively pull cevm_bls_kzg_canonical_cpu,
+    # which is currently broken on this branch (unrelated to CREATE2 work).
+    # Inlining the dependency keeps the KAT runnable without dragging the
+    # rest of the graph along.
+    add_executable(cevm_create2_address_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../test/unittests/cevm_create2_address_test.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel/evm_kernel_host.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/../cevm_precompiles/keccak.c)
+    target_compile_features(cevm_create2_address_test PRIVATE cxx_std_20)
+    target_link_libraries(cevm_create2_address_test PRIVATE
+        "-framework Metal" "-framework Foundation"
+    )
+    target_include_directories(cevm_create2_address_test PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel>
+        # `..` lets `<cevm_precompiles/keccak.hpp>` resolve to lib/cevm_precompiles/.
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
+        # local-relative include path for keccak.c -> "keccak.h" + "hash_types.h".
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../cevm_precompiles>
         $<BUILD_INTERFACE:${include_dir}>
     )
 

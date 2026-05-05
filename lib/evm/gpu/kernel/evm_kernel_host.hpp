@@ -9,6 +9,9 @@
 #include "evm_interpreter.hpp"
 #include "uint256_gpu.hpp"
 
+#include <cevm_precompiles/keccak.hpp>
+
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -90,6 +93,33 @@ struct HostTransaction
     /// Empty by default; `gpu_dispatch.cpp` fills them from `Config`.
     std::vector<uint8_t> warm_addresses;
     std::vector<uint8_t> warm_storage_keys;
+};
+
+/// Snapshot of the touched account / storage state for a batch.
+/// The dispatcher (cevm wrapper around evmc::Host) collects every
+/// (caller, target, code-target) tuple referenced by the batch, fetches
+/// the current state once, and hands the result to EvmKernelHost via
+/// `set_state_snapshot()`. The host then packs the snapshot into the
+/// kernel's hash tables before dispatch so the OP_CALL device path can
+/// `kernel_lookup_account` / `kernel_lookup_code` on the GPU.
+///
+/// Convention: `address` is canonical 20-byte BE (byte 0 is the most
+/// significant). `balance` is little-endian limbs (w[0] = low). Empty
+/// `code` means EOA. Multiple accounts with the same address are
+/// rejected at pack time (deterministic dedupe is the dispatcher's job).
+struct HostStateAccount
+{
+    uint8_t                   address[20] = {};
+    uint64_t                  nonce       = 0;
+    uint64_t                  balance[4]  = {};
+    std::vector<uint8_t>      code;
+    uint8_t                   code_hash[32]    = {};
+    uint8_t                   storage_root[32] = {};
+};
+
+struct HostStateSnapshot
+{
+    std::vector<HostStateAccount> accounts;
 };
 
 enum class TxStatus : uint32_t
@@ -178,19 +208,90 @@ public:
 
     virtual const char* device_name() const = 0;
 
+    /// Batched CREATE2 address derivation on the GPU. EIP-1014:
+    ///   address = keccak256(0xff || sender(20) || salt(32) || initcode_hash(32))[12:32]
+    ///
+    /// Buffer layouts are packed flat arrays:
+    ///   senders         : n * 20 bytes
+    ///   salts           : n * 32 bytes
+    ///   initcode_hashes : n * 32 bytes
+    ///   out_addrs       : n * 20 bytes (caller-allocated)
+    ///
+    /// Synchronous: enqueues one thread per tuple, blocks until done. The
+    /// kernel is independent of the EVM execution path — no fall-back
+    /// CallNotSupported semantics involved.
+    virtual void compute_create2_address_batch(
+        std::span<const uint8_t> senders,
+        std::span<const uint8_t> salts,
+        std::span<const uint8_t> initcode_hashes,
+        std::span<uint8_t>       out_addrs,
+        std::size_t              n) = 0;
+
+    /// Bind a state snapshot for the next dispatch. The host packs the
+    /// accounts into the kernel's hash table (FNV-1a with linear-probe,
+    /// power-of-two capacity = next_pow2(2 * accounts.size())) and
+    /// writes the contract code into the code dictionary. Empty
+    /// snapshot (default) leaves the kernel falling back to
+    /// CallNotSupported on CALL/CREATE — same as before this hook.
+    ///
+    /// Snapshot lifetime: copied into the host's internal cache. Safe
+    /// to discard after this call returns.
+    virtual void set_state_snapshot(const HostStateSnapshot& state) = 0;
+
+    /// Read back the GPU-resident account hash table after the most
+    /// recent dispatch. Returns the same set of accounts that were
+    /// bound via `set_state_snapshot()`, but with `nonce` / `balance` /
+    /// `code_hash` reflecting any kernel writes (OP_CALL value transfer,
+    /// CREATE contract install, etc.). The dispatcher uses this to
+    /// flush GPU mutations back to the cevm host state map.
+    ///
+    /// If no state was bound (or the table was packed empty) the
+    /// returned snapshot has zero accounts. Code blobs are not
+    /// rehydrated — callers that need the deployed bytecode after a
+    /// CREATE must consult the host-side dispatcher's code journal.
+    virtual HostStateSnapshot read_state_snapshot() = 0;
+
 protected:
     EvmKernelHost() = default;
     EvmKernelHost(const EvmKernelHost&) = delete;
     EvmKernelHost& operator=(const EvmKernelHost&) = delete;
 };
 
+/// CPU reference for CREATE2 address derivation. Used as the byte-equality
+/// oracle in tests and as the cevm fall-back path. Output is 20 bytes
+/// (the trailing 20 bytes of keccak256(0xff || sender || salt || initcode_hash)).
+inline std::array<uint8_t, 20> compute_create2_address_cpu(
+    std::span<const uint8_t, 20> sender,
+    std::span<const uint8_t, 32> salt,
+    std::span<const uint8_t, 32> initcode_hash) noexcept
+{
+    uint8_t preimage[85];
+    preimage[0] = 0xff;
+    std::memcpy(preimage + 1,         sender.data(),        20);
+    std::memcpy(preimage + 1 + 20,    salt.data(),          32);
+    std::memcpy(preimage + 1 + 52,    initcode_hash.data(), 32);
+
+    auto digest = ethash::keccak256(preimage, sizeof(preimage));
+
+    std::array<uint8_t, 20> out{};
+    std::memcpy(out.data(), digest.bytes + 12, 20);
+    return out;
+}
+
 /// Optional per-execution context: block fields (chain id, timestamp, etc.)
 /// the interpreter reads via ORIGIN/COINBASE/TIMESTAMP/.../BLOBHASH. Default-
 /// constructed = all zeros, which matches the GPU "no host" behaviour the
 /// parity tests assert on.
+///
+/// `state` is the LP-108 Phase 5 CPU mirror of the GPU `account_table` +
+/// `code_dict` buffers. When empty, the CPU CALL trampoline emits
+/// CallNotSupported (matches the GPU `state_acct_cap == 0` fallback). When
+/// populated, the CPU runs the same trampoline as the GPU — byte-equality
+/// of {status, gas_used, output} is the LP-108 production gate.
 struct CpuExecOptions
 {
     BlockContext block_ctx{};
+    HostStateSnapshot state{};
 };
 
 inline TxResult execute_cpu(const HostTransaction& tx,
@@ -206,6 +307,47 @@ inline TxResult execute_cpu(const HostTransaction& tx,
     interp.address = tx.address;
     interp.value = tx.value;
     interp.block_ctx = &opts.block_ctx;
+
+    // LP-108 Phase 5: pack the state snapshot into the CPU CALL trampoline
+    // lookup table. Linear scan replaces the GPU FNV-1a probe (CPU isn't
+    // gas-constrained on lookup; the trampoline test corpus stays small).
+    // The CallStateAccount entries reference the snapshot's `code` bytes
+    // directly — opts must outlive execute().
+    //
+    // Allocate headroom for CREATE/CREATE2 inserts (one new account per
+    // CREATE in a single-tx batch). +8 slots covers the test corpus;
+    // larger init programs are TODO(cpu-create-multi-deploy-cache).
+    constexpr size_t kCreateHeadroom = 8;
+    std::vector<CallStateAccount> call_state(opts.state.accounts.size() + kCreateHeadroom);
+    for (size_t i = 0; i < opts.state.accounts.size(); ++i)
+    {
+        const HostStateAccount& src = opts.state.accounts[i];
+        CallStateAccount& dst       = call_state[i];
+        for (int b = 0; b < 20; ++b) dst.address[b]   = src.address[b];
+        for (int b = 0; b < 32; ++b) dst.code_hash[b] = src.code_hash[b];
+        dst.code      = src.code.empty() ? nullptr : src.code.data();
+        dst.code_size = static_cast<uint32_t>(src.code.size());
+        dst.nonce      = src.nonce;
+        dst.balance[0] = src.balance[0];
+        dst.balance[1] = src.balance[1];
+        dst.balance[2] = src.balance[2];
+        dst.balance[3] = src.balance[3];
+        dst.valid      = 1;
+    }
+    interp.state_accounts        = call_state.empty() ? nullptr : call_state.data();
+    interp.state_account_count   = static_cast<uint32_t>(opts.state.accounts.size());
+    interp.state_account_capacity= static_cast<uint32_t>(call_state.size());
+
+    // CREATE init_code execution storage + deployed-code journal. Sized
+    // to match the GPU thread-local cap; larger init blobs bail with
+    // CallNotSupported (TODO(create-init-bigger-buf)).
+    constexpr size_t kInitCodeCap = 2048;
+    std::vector<uint8_t> init_code_storage(kInitCodeCap, 0);
+    std::vector<uint8_t> new_code_storage(kInitCodeCap, 0);
+    interp.init_code_storage  = init_code_storage.data();
+    interp.init_code_capacity = static_cast<uint32_t>(init_code_storage.size());
+    interp.state_new_code     = new_code_storage.data();
+    interp.state_new_code_size= 0;
 
     std::vector<uint8_t> memory(HOST_MAX_MEMORY_PER_TX, 0);
     std::vector<uint8_t> output(HOST_MAX_OUTPUT_PER_TX, 0);
