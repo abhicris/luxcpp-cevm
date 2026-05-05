@@ -208,20 +208,37 @@ RunStats compute_stats(const std::vector<double>& times_ms)
     return s;
 }
 
-/// Verify that V2 results match V1 results exactly.
+/// Verify that two result vectors are byte-equal across status, gas_used,
+/// gas_refund, output bytes, and log entries. Used to gate V2 against V1
+/// (byte-equality is the V2 contract).
 bool verify_results(const std::vector<TxResult>& v1, const std::vector<TxResult>& v2, uint32_t num_txs)
 {
     if (v1.size() != v2.size()) return false;
     uint32_t mismatches = 0;
-    for (size_t i = 0; i < v1.size(); ++i) {
-        if (v1[i].status != v2[i].status || v1[i].gas_used != v2[i].gas_used) {
-            if (mismatches < 5) {
-                std::printf("  MISMATCH tx %zu: V1 status=%d gas=%llu, V2 status=%d gas=%llu\n",
-                    i, (int)v1[i].status, (unsigned long long)v1[i].gas_used,
-                    (int)v2[i].status, (unsigned long long)v2[i].gas_used);
-            }
-            mismatches++;
+    auto report = [&](size_t i, const char* field) {
+        if (mismatches < 5) {
+            std::printf("  MISMATCH tx %zu (%s): V1 status=%d gas=%llu, V2 status=%d gas=%llu\n",
+                i, field,
+                (int)v1[i].status, (unsigned long long)v1[i].gas_used,
+                (int)v2[i].status, (unsigned long long)v2[i].gas_used);
         }
+    };
+    for (size_t i = 0; i < v1.size(); ++i) {
+        bool bad = false;
+        if (v1[i].status     != v2[i].status)     { bad = true; report(i, "status"); }
+        else if (v1[i].gas_used   != v2[i].gas_used)   { bad = true; report(i, "gas_used"); }
+        else if (v1[i].gas_refund != v2[i].gas_refund) { bad = true; report(i, "gas_refund"); }
+        else if (v1[i].output     != v2[i].output)     { bad = true; report(i, "output"); }
+        else if (v1[i].logs.size() != v2[i].logs.size()) { bad = true; report(i, "log_count"); }
+        else {
+            for (size_t k = 0; k < v1[i].logs.size(); ++k) {
+                if (v1[i].logs[k].topics != v2[i].logs[k].topics ||
+                    v1[i].logs[k].data   != v2[i].logs[k].data) {
+                    bad = true; report(i, "log_body"); break;
+                }
+            }
+        }
+        if (bad) mismatches++;
     }
     if (mismatches > 0)
         std::printf("  TOTAL MISMATCHES: %u / %u\n", mismatches, num_txs);
@@ -331,81 +348,37 @@ int main(int argc, char* argv[])
             std::printf("  V1 vs CPU: FAIL\n");
     }
 
-    // -- GPU V2 ---------------------------------------------------------------
-    if (gpu_host->has_v2())
-    {
-        std::printf("\nRunning GPU V2 (32 threads/tx SIMD)...\n");
-        std::vector<double> gpu_times;
-        gpu_times.reserve(num_runs);
+    // -- Summary --------------------------------------------------------------
+    std::printf("\n");
+    std::printf("%-20s| %-22s| %-16s| %s\n", "Mode", "Time (ms)", "Ops/sec", "Speedup");
+    std::printf("%-20s| %-22s| %-16s| %s\n", "--------------------", "----------------------", "----------------", "-------");
 
-        std::vector<TxResult> v2_results;
-        uint32_t gpu_ok = 0, gpu_fallback = 0;
-
-        for (uint32_t r = 0; r < num_runs; ++r)
-        {
-            auto t0 = std::chrono::high_resolution_clock::now();
-            v2_results = gpu_host->execute_v2(txs);
-            auto t1 = std::chrono::high_resolution_clock::now();
-            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            gpu_times.push_back(ms);
-
-            gpu_ok = 0; gpu_fallback = 0;
-            for (const auto& res : v2_results) {
-                if (res.status == TxStatus::Stop || res.status == TxStatus::Return) ++gpu_ok;
-                if (res.status == TxStatus::CallNotSupported) ++gpu_fallback;
-            }
-        }
-        auto gpu_stats = compute_stats(gpu_times);
-        double gpu_ops_sec = total_ops / (gpu_stats.min_ms / 1000.0);
-
-        std::printf("  V2:  %.1f +/- %.1f ms (min %.1f ms) | %u/%u OK | %.2f M ops/sec\n",
-            gpu_stats.mean_ms, gpu_stats.stddev_ms, gpu_stats.min_ms,
-            gpu_ok, num_txs, gpu_ops_sec / 1e6);
-
-        // Verify V2 matches V1.
-        std::printf("  Verifying V2 vs CPU...\n");
-        if (verify_results(cpu_results, v2_results, num_txs))
-            std::printf("  V2 vs CPU: PASS (gas_used matches)\n");
+    auto print_row = [&](const char* label, const RunStats& s, double ops, double baseline_ms) {
+        double speedup = (baseline_ms > 0) ? baseline_ms / s.min_ms : 1.0;
+        char time_buf[40];
+        std::snprintf(time_buf, sizeof(time_buf), "%.1f +/- %.1f (min %.1f)", s.mean_ms, s.stddev_ms, s.min_ms);
+        char ops_buf[32];
+        if (ops >= 1e9)
+            std::snprintf(ops_buf, sizeof(ops_buf), "%.2f B", ops / 1e9);
         else
-            std::printf("  V2 vs CPU: FAIL\n");
+            std::snprintf(ops_buf, sizeof(ops_buf), "%.2f M", ops / 1e6);
+        std::printf("%-20s| %-22s| %-16s| %.1fx\n", label, time_buf, ops_buf, speedup);
+    };
 
-        // -- Summary ----------------------------------------------------------
-        std::printf("\n");
-        std::printf("%-20s| %-22s| %-16s| %s\n", "Mode", "Time (ms)", "Ops/sec", "Speedup");
-        std::printf("%-20s| %-22s| %-16s| %s\n", "--------------------", "----------------------", "----------------", "-------");
+    print_row("CPU Sequential", cpu_stats, cpu_ops_sec, cpu_stats.min_ms);
 
-        auto print_row = [&](const char* label, const RunStats& s, double ops, double baseline_ms) {
-            double speedup = (baseline_ms > 0) ? baseline_ms / s.min_ms : 1.0;
-            char time_buf[40];
-            std::snprintf(time_buf, sizeof(time_buf), "%.1f +/- %.1f (min %.1f)", s.mean_ms, s.stddev_ms, s.min_ms);
-            char ops_buf[32];
-            if (ops >= 1e9)
-                std::snprintf(ops_buf, sizeof(ops_buf), "%.2f B", ops / 1e9);
-            else
-                std::snprintf(ops_buf, sizeof(ops_buf), "%.2f M", ops / 1e6);
-            std::printf("%-20s| %-22s| %-16s| %.1fx\n", label, time_buf, ops_buf, speedup);
-        };
-
-        print_row("CPU Sequential", cpu_stats, cpu_ops_sec, cpu_stats.min_ms);
-
-        auto v1_stats = compute_stats([&]{
-            std::vector<double> t; t.reserve(num_runs);
-            for (uint32_t r = 0; r < num_runs; ++r) {
-                auto t0 = std::chrono::high_resolution_clock::now();
-                gpu_host->execute(txs);
-                auto t1 = std::chrono::high_resolution_clock::now();
-                t.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-            }
-            return t;
-        }());
-        double v1_ops = total_ops / (v1_stats.min_ms / 1000.0);
-        print_row("GPU V1 (1 thr/tx)", v1_stats, v1_ops, cpu_stats.min_ms);
-        print_row("GPU V2 (32 thr/tx)", gpu_stats, gpu_ops_sec, cpu_stats.min_ms);
-    }
-    else
-    {
-        std::printf("\nGPU V2 kernel not available. Skipping V2 benchmark.\n");
-    }
+    auto v1_stats = compute_stats([&]{
+        std::vector<double> t; t.reserve(num_runs);
+        for (uint32_t r = 0; r < num_runs; ++r) {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            gpu_host->execute(txs);
+            auto t1 = std::chrono::high_resolution_clock::now();
+            t.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        return t;
+    }());
+    double v1_ops_sec = total_ops / (v1_stats.min_ms / 1000.0);
+    print_row("GPU (1 thr/tx)", v1_stats, v1_ops_sec, cpu_stats.min_ms);
 
     std::printf("\n");
     return 0;

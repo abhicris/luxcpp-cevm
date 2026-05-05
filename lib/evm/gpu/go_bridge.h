@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define EVM_GPU_ABI_VERSION 5
+#define EVM_GPU_ABI_VERSION 6
 
 // Backend constants — must match evm::gpu::Backend.
 #define EVM_GPU_BACKEND_CPU_SEQUENTIAL 0
@@ -134,6 +134,40 @@ CGpuBlockResultV2 gpu_execute_block_v3(
     uint32_t              num_threads,
     uint8_t               revision,
     const CBlockContext*  block_ctx
+);
+
+// State snapshot account entry for V4. Layout matches the dispatch-layer
+// StateAccount byte-for-byte. `code_off`/`code_size` index into the flat
+// `code_blob` argument of gpu_execute_block_v4. `code_size == 0` means EOA
+// (no contract code). `balance` is little-endian limbs, w[0] = low 64 bits.
+typedef struct {
+    uint8_t  address[20];
+    uint64_t nonce;
+    uint64_t balance[4];
+    uint32_t code_off;
+    uint32_t code_size;
+    uint8_t  code_hash[32];
+    uint8_t  storage_root[32];
+} CGpuStateAccount;
+
+// V4 block execution: V3 + caller-supplied state snapshot. The dispatcher
+// hands the snapshot to the kernel host via set_state_snapshot before
+// dispatch so the GPU CALL/CREATE path can resolve target nonces, balances,
+// and code without falling back to a host trampoline. Pass `accounts==NULL`
+// or `n_accounts==0` for V3 semantics (kernel returns CallNotSupported on
+// CALL/CREATE; dispatcher falls back to cevm CPU). `code_blob` may be NULL
+// when every account is EOA. The result struct is the same V2 shape.
+CGpuBlockResultV2 gpu_execute_block_v4(
+    const CGpuTx*           txs,
+    uint32_t                num_txs,
+    uint8_t                 backend,
+    uint32_t                num_threads,
+    uint8_t                 revision,
+    const CBlockContext*    block_ctx,
+    const CGpuStateAccount* accounts,
+    uint32_t                n_accounts,
+    const uint8_t*          code_blob,
+    uint32_t                code_blob_size
 );
 
 void gpu_free_result(CGpuBlockResult* result);
