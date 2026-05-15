@@ -98,7 +98,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luxcpp/crypto
-          ref: v1.4.2
+          # Pin to main SHA c2d7963e (post-v1.4.2). v1.4.2 ships an
+          # incomplete kzg/c-abi/c_kzg.cpp missing the `#include "sha256.hpp"`
+          # required for `cevm::crypto::sha256` lookups; the May-5 commit
+          # fixes that. Repin once a v1.4.3 tag cuts.
+          ref: c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           path: crypto-checkout
           fetch-depth: 1
 
@@ -142,6 +146,17 @@ jobs:
               # resolves to a real tree (canonical bls/kzg/sha256 sources +
               # blst.cmake). Sanity check before invoking cevm cmake.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # Configure crypto so kzg/CMakeLists.txt generates
+              # /crypto/build/kzg/trusted_setup.inc.h (consumed by
+              # crypto/kzg/cpp/kzg_blob.cpp which cevm compiles directly)
+              # AND so FetchContent populates
+              # /crypto/build/_deps/luxfi_c_kzg_4844-src/. Both paths are
+              # added to cevm_bls_kzg_canonical_cpu's include search list.
+              cmake -S /crypto -B /crypto/build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCRYPTO_BUILD_TESTS=OFF
+              test -f /crypto/build/kzg/trusted_setup.inc.h
+              test -d /crypto/build/_deps/luxfi_c_kzg_4844-src/src
               cmake -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -244,7 +259,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luxcpp/crypto
-          ref: v1.4.2
+          # Pin to main SHA c2d7963e (post-v1.4.2). v1.4.2 ships an
+          # incomplete kzg/c-abi/c_kzg.cpp missing the `#include "sha256.hpp"`
+          # required for `cevm::crypto::sha256` lookups; the May-5 commit
+          # fixes that. Repin once a v1.4.3 tag cuts.
+          ref: c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           path: crypto-checkout
           fetch-depth: 1
 
@@ -277,6 +296,13 @@ jobs:
               cmake --build zap-cpp-core/build --target install -j\$(nproc)
               # luxcpp/crypto sibling tree mounted at /crypto.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # Configure crypto: generates kzg/trusted_setup.inc.h and
+              # populates _deps/luxfi_c_kzg_4844-src/ (consumed by cevm).
+              cmake -S /crypto -B /crypto/build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCRYPTO_BUILD_TESTS=OFF
+              test -f /crypto/build/kzg/trusted_setup.inc.h
+              test -d /crypto/build/_deps/luxfi_c_kzg_4844-src/src
               cmake -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -349,7 +375,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luxcpp/crypto
-          ref: v1.4.2
+          # Pin to main SHA c2d7963e (post-v1.4.2). v1.4.2 ships an
+          # incomplete kzg/c-abi/c_kzg.cpp missing the `#include "sha256.hpp"`
+          # required for `cevm::crypto::sha256` lookups; the May-5 commit
+          # fixes that. Repin once a v1.4.3 tag cuts.
+          ref: c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           path: crypto-checkout
           fetch-depth: 1
 
@@ -381,11 +411,12 @@ jobs:
               apt-get update -q
               apt-get install -qy --no-install-recommends \
                 ca-certificates cmake ninja-build git \
-                g++-aarch64-linux-gnu
+                g++ g++-aarch64-linux-gnu
               cd /src
               # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
               # so cevm's find_package(lux-zap-core 0.1 CONFIG) succeeds. Built
-              # with host gcc since it's header-only — no toolchain dependency.
+              # with host g++ since it's header-only — no toolchain dependency,
+              # but cmake's project(... LANGUAGES CXX) still requires a host CXX.
               # -G Ninja: debian:bookworm apt-installs ninja-build but NOT make,
               # so the default Unix Makefiles generator can't bootstrap.
               cmake -S zap-cpp-core -B zap-cpp-core/build -G Ninja \
@@ -393,8 +424,16 @@ jobs:
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j\$(nproc)
-              # luxcpp/crypto sibling tree mounted at /crypto.
+              # luxcpp/crypto sibling tree mounted at /crypto. Configure with
+              # the HOST toolchain (not aarch64-cross) so trusted_setup.inc.h
+              # generation + FetchContent populate succeed; the generated
+              # header is consumed by the cross-built cevm objects.
               test -f /crypto/bls/test/cmake/blst.cmake
+              cmake -S /crypto -B /crypto/build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCRYPTO_BUILD_TESTS=OFF
+              test -f /crypto/build/kzg/trusted_setup.inc.h
+              test -d /crypto/build/_deps/luxfi_c_kzg_4844-src/src
               cmake -B build-arm64 -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -495,7 +534,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luxcpp/crypto
-          ref: v1.4.2
+          # Pin to main SHA c2d7963e (post-v1.4.2). v1.4.2 ships an
+          # incomplete kzg/c-abi/c_kzg.cpp missing the `#include "sha256.hpp"`
+          # required for `cevm::crypto::sha256` lookups; the May-5 commit
+          # fixes that. Repin once a v1.4.3 tag cuts.
+          ref: c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           path: crypto-checkout
           fetch-depth: 1
 
@@ -562,8 +605,21 @@ jobs:
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j$(nproc)
-              # luxcpp/crypto sibling tree mounted at /crypto.
+              # luxcpp/crypto sibling tree mounted at /crypto. Configure with
+              # the host Linux toolchain (not osxcross) so trusted_setup.inc.h
+              # generation + FetchContent populate succeed; the generated
+              # header is consumed by the osxcross-built cevm objects via
+              # cevm_bls_kzg_canonical_cpu include paths.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # Need g++ to satisfy crypto project(... LANGUAGES C CXX).
+              if ! command -v g++ >/dev/null 2>&1; then
+                apt-get install -qy --no-install-recommends g++
+              fi
+              cmake -S /crypto -B /crypto/build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCRYPTO_BUILD_TESTS=OFF
+              test -f /crypto/build/kzg/trusted_setup.inc.h
+              test -d /crypto/build/_deps/luxfi_c_kzg_4844-src/src
               # shellcheck disable=SC1091
               . /root/osxcross/osxcrossenv
               export OSXCROSS_TARGET="x86_64-apple-${OSXCROSS_TARGET_OS}"
@@ -656,7 +712,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: luxcpp/crypto
-          ref: v1.4.2
+          # Pin to main SHA c2d7963e (post-v1.4.2). v1.4.2 ships an
+          # incomplete kzg/c-abi/c_kzg.cpp missing the `#include "sha256.hpp"`
+          # required for `cevm::crypto::sha256` lookups; the May-5 commit
+          # fixes that. Repin once a v1.4.3 tag cuts.
+          ref: c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           path: crypto-checkout
           fetch-depth: 1
 
@@ -722,8 +782,19 @@ jobs:
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j$(nproc)
-              # luxcpp/crypto sibling tree mounted at /crypto.
+              # luxcpp/crypto sibling tree mounted at /crypto. Configure with
+              # the host Linux toolchain (not osxcross) so trusted_setup.inc.h
+              # generation + FetchContent populate succeed; the generated
+              # header is consumed by the osxcross-built cevm objects.
               test -f /crypto/bls/test/cmake/blst.cmake
+              if ! command -v g++ >/dev/null 2>&1; then
+                apt-get install -qy --no-install-recommends g++
+              fi
+              cmake -S /crypto -B /crypto/build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCRYPTO_BUILD_TESTS=OFF
+              test -f /crypto/build/kzg/trusted_setup.inc.h
+              test -d /crypto/build/_deps/luxfi_c_kzg_4844-src/src
               # shellcheck disable=SC1091
               . /root/osxcross/osxcrossenv
               export OSXCROSS_TARGET="arm64-apple-${OSXCROSS_TARGET_OS}"
@@ -827,8 +898,13 @@ jobs:
         run: |
           set -eux
           rm -rf "${RUNNER_WORKSPACE}/crypto"
-          git clone --branch v1.4.2 --depth 1 \
+          # Pin to main SHA c2d7963e (post-v1.4.2). See linux-amd64 job
+          # comment for rationale. Two-step (clone + checkout) since
+          # `git clone --depth 1` cannot target an arbitrary SHA.
+          git clone --filter=tree:0 \
             https://github.com/luxcpp/crypto.git "${RUNNER_WORKSPACE}/crypto"
+          git -C "${RUNNER_WORKSPACE}/crypto" checkout \
+            c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
 
       - name: Cache Hunter packages
@@ -846,6 +922,14 @@ jobs:
             -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
             -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
           cmake --build zap-cpp-core/build --target install -j$(sysctl -n hw.logicalcpu)
+
+      - name: Configure luxcpp/crypto (generates trusted_setup.inc.h)
+        run: |
+          cmake -S "${RUNNER_WORKSPACE}/crypto" -B "${RUNNER_WORKSPACE}/crypto/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCRYPTO_BUILD_TESTS=OFF
+          test -f "${RUNNER_WORKSPACE}/crypto/build/kzg/trusted_setup.inc.h"
+          test -d "${RUNNER_WORKSPACE}/crypto/build/_deps/luxfi_c_kzg_4844-src/src"
 
       - name: Build
         run: |
@@ -922,8 +1006,13 @@ jobs:
         run: |
           set -eux
           rm -rf "${RUNNER_WORKSPACE}/crypto"
-          git clone --branch v1.4.2 --depth 1 \
+          # Pin to main SHA c2d7963e (post-v1.4.2). See linux-amd64 job
+          # comment for rationale. Two-step (clone + checkout) since
+          # `git clone --depth 1` cannot target an arbitrary SHA.
+          git clone --filter=tree:0 \
             https://github.com/luxcpp/crypto.git "${RUNNER_WORKSPACE}/crypto"
+          git -C "${RUNNER_WORKSPACE}/crypto" checkout \
+            c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
 
       - name: Cache Hunter packages
@@ -941,6 +1030,14 @@ jobs:
             -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
             -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
           cmake --build zap-cpp-core/build --target install -j$(sysctl -n hw.logicalcpu)
+
+      - name: Configure luxcpp/crypto (generates trusted_setup.inc.h)
+        run: |
+          cmake -S "${RUNNER_WORKSPACE}/crypto" -B "${RUNNER_WORKSPACE}/crypto/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCRYPTO_BUILD_TESTS=OFF
+          test -f "${RUNNER_WORKSPACE}/crypto/build/kzg/trusted_setup.inc.h"
+          test -d "${RUNNER_WORKSPACE}/crypto/build/_deps/luxfi_c_kzg_4844-src/src"
 
       - name: Build
         run: |
