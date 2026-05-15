@@ -240,7 +240,7 @@ jobs:
     needs: resolve-tag
     runs-on: lux-build-linux-arm64
     timeout-minutes: 60
-    if: ${{ vars.LUX_BUILD_ARM64_NATIVE == 'true' }}
+    if: ${{ vars.BUILD_ARM64_NATIVE == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -356,7 +356,7 @@ jobs:
     needs: resolve-tag
     runs-on: lux-build-linux-amd64
     timeout-minutes: 90
-    if: ${{ vars.LUX_BUILD_ARM64_NATIVE != 'true' }}
+    if: ${{ vars.BUILD_ARM64_NATIVE != 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -515,7 +515,7 @@ jobs:
     needs: resolve-tag
     runs-on: lux-build-linux-amd64
     timeout-minutes: 120
-    if: ${{ vars.LUX_BUILD_DARWIN_AMD64_OSXCROSS != 'false' }}
+    if: ${{ vars.BUILD_DARWIN_AMD64_OSXCROSS != 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -693,7 +693,7 @@ jobs:
     needs: resolve-tag
     runs-on: lux-build-linux-amd64
     timeout-minutes: 120
-    if: ${{ vars.LUX_BUILD_DARWIN_ARM64_OSXCROSS != 'false' }}
+    if: ${{ vars.BUILD_DARWIN_ARM64_OSXCROSS != 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -867,14 +867,14 @@ jobs:
   # -------------------------------------------------------------------------
   # darwin native (Phase 3) — kept gated and OFF by default. Activates
   # when a self-hosted Mac builder is registered AND the corresponding
-  # vars.LUX_BUILD_DARWIN_*_NATIVE = 'true' is set. Until then the
+  # vars.BUILD_DARWIN_*_NATIVE = 'true' is set. Until then the
   # Phase 2 osxcross jobs above produce darwin artifacts.
   # -------------------------------------------------------------------------
   build-darwin-amd64:
     needs: resolve-tag
     runs-on: [self-hosted, macOS, X64]
     timeout-minutes: 60
-    if: ${{ vars.LUX_BUILD_DARWIN_AMD64_NATIVE == 'true' }}
+    if: ${{ vars.BUILD_DARWIN_AMD64_NATIVE == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -987,7 +987,7 @@ jobs:
     needs: resolve-tag
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 60
-    if: ${{ vars.LUX_BUILD_DARWIN_ARM64_NATIVE == 'true' }}
+    if: ${{ vars.BUILD_DARWIN_ARM64_NATIVE == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
