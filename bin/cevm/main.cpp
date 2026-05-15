@@ -5,7 +5,7 @@
 /// cevm: C++ EVM Lux VM plugin binary.
 ///
 /// Speaks ZAP protocol natively to luxd. Launch modes:
-///   - LUX_VM_TRANSPORT=zap: perform ZAP handshake and serve VM requests
+///   - VM_TRANSPORT=zap: perform ZAP handshake and serve VM requests
 ///   - No env var: print version and exit (diagnostic mode)
 
 #include "evm_backend.hpp"
@@ -29,7 +29,7 @@ constexpr uint32_t PROTOCOL_VERSION = 42;
 
 /// Perform ZAP handshake with luxd runtime engine.
 ///
-/// 1. Read LUX_VM_RUNTIME_ENGINE_ADDR from env
+/// 1. Read VM_RUNTIME_ENGINE_ADDR from env
 /// 2. Bind TCP listener on 127.0.0.1:0
 /// 3. Connect to runtime engine, send handshake
 /// 4. Read 1-byte ACK
@@ -37,10 +37,10 @@ constexpr uint32_t PROTOCOL_VERSION = 42;
 /// 6. Return the connected fd
 int zap_handshake()
 {
-    const char* engine_addr = std::getenv("LUX_VM_RUNTIME_ENGINE_ADDR");
+    const char* engine_addr = std::getenv("VM_RUNTIME_ENGINE_ADDR");
     if (engine_addr == nullptr)
     {
-        fprintf(stderr, "[cevm] error: LUX_VM_RUNTIME_ENGINE_ADDR not set\n");
+        fprintf(stderr, "[cevm] error: VM_RUNTIME_ENGINE_ADDR not set\n");
         return -1;
     }
 
@@ -194,11 +194,11 @@ int main(int argc, char* argv[])
     }
 
     // Check transport mode.
-    const char* transport = std::getenv("LUX_VM_TRANSPORT");
+    const char* transport = std::getenv("VM_TRANSPORT");
     if (transport == nullptr || std::strcmp(transport, "zap") != 0)
     {
         std::printf("cevm/0.1.0 - C++ EVM Lux VM plugin\n");
-        std::printf("usage: set LUX_VM_TRANSPORT=zap and LUX_VM_RUNTIME_ENGINE_ADDR to run as VM plugin\n");
+        std::printf("usage: set VM_TRANSPORT=zap and VM_RUNTIME_ENGINE_ADDR to run as VM plugin\n");
         return 0;
     }
 

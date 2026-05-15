@@ -968,17 +968,36 @@ target_compile_features(evm-bench-state PRIVATE cxx_std_20)
 target_link_libraries(evm-bench-state PRIVATE evm-state evm evmc::evmc)
 
 # cevm: C++ EVM Lux VM plugin binary (ZAP protocol)
+hunter_add_package(nlohmann_json)
+find_package(nlohmann_json CONFIG REQUIRED)
+
 add_executable(cevm
     ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/main.cpp
 )
 target_compile_features(cevm PRIVATE cxx_std_20)
-target_link_libraries(cevm PRIVATE evm-state evm-gpu evm evmc::evmc intx::intx)
+target_link_libraries(cevm PRIVATE evm-state evm-gpu evm evmc::evmc intx::intx nlohmann_json::nlohmann_json)
 if(LUXCPP_GPU_FOUND)
     target_link_libraries(cevm PRIVATE luxgpu_core_static)
 endif()
 target_include_directories(cevm PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${include_dir}>
+)
+
+# D — canonical mainnet hash + state root parity check.
+# Standalone tool that exercises eth_mpt.hpp against the canonical mainnet
+# C-chain alloc and asserts both the state root and the 16-field block
+# header hash equal the values pinned in ~/work/lux/genesis/configs/mainnet/
+# cchain.json. Built unconditionally so CI catches drift.
+add_executable(cevm-genesis-parity
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/genesis_parity_test.cpp
+)
+target_compile_features(cevm-genesis-parity PRIVATE cxx_std_20)
+target_link_libraries(cevm-genesis-parity PRIVATE cevm::precompiles evmc::evmc intx::intx)
+target_include_directories(cevm-genesis-parity PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${include_dir}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
 )
 
 # Unified GPU pipeline test (consensus + EVM + FHE on same device)

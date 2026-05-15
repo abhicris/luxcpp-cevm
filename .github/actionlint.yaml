@@ -1,0 +1,6 @@
+# Custom self-hosted runner labels for the Lux ARC scale sets.
+# These are registered in do-sfo3-hanzo-k8s/actions-runner-system.
+self-hosted-runner:
+  labels:
+    - lux-build-linux-amd64
+    - lux-build-linux-arm64
