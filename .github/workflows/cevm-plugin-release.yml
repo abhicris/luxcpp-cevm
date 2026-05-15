@@ -114,9 +114,10 @@ jobs:
           # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
           # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
           # it when found, which puts <gpu>/include/ on the consumer
-          # interface. Without this checkout cevm's evm-gpu compile fails
-          # with "lux/gpu.h: No such file or directory".
-          ref: v0.30.9
+          # interface. Pin to main SHA 9d36d6ee (post-v0.30.9): v0.30.9
+          # ships an undeclared BLS_SIG_SIZE in src/gpu_core.cpp:1569 that
+          # was fixed in commit 035a1c43. Repin once a v0.31 tag cuts.
+          ref: 9d36d6eece18d4ca1e1cfdff6783c4789549033b
           path: gpu-checkout
           fetch-depth: 1
 
@@ -294,9 +295,10 @@ jobs:
           # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
           # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
           # it when found, which puts <gpu>/include/ on the consumer
-          # interface. Without this checkout cevm's evm-gpu compile fails
-          # with "lux/gpu.h: No such file or directory".
-          ref: v0.30.9
+          # interface. Pin to main SHA 9d36d6ee (post-v0.30.9): v0.30.9
+          # ships an undeclared BLS_SIG_SIZE in src/gpu_core.cpp:1569 that
+          # was fixed in commit 035a1c43. Repin once a v0.31 tag cuts.
+          ref: 9d36d6eece18d4ca1e1cfdff6783c4789549033b
           path: gpu-checkout
           fetch-depth: 1
 
@@ -429,9 +431,10 @@ jobs:
           # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
           # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
           # it when found, which puts <gpu>/include/ on the consumer
-          # interface. Without this checkout cevm's evm-gpu compile fails
-          # with "lux/gpu.h: No such file or directory".
-          ref: v0.30.9
+          # interface. Pin to main SHA 9d36d6ee (post-v0.30.9): v0.30.9
+          # ships an undeclared BLS_SIG_SIZE in src/gpu_core.cpp:1569 that
+          # was fixed in commit 035a1c43. Repin once a v0.31 tag cuts.
+          ref: 9d36d6eece18d4ca1e1cfdff6783c4789549033b
           path: gpu-checkout
           fetch-depth: 1
 
@@ -607,9 +610,10 @@ jobs:
           # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
           # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
           # it when found, which puts <gpu>/include/ on the consumer
-          # interface. Without this checkout cevm's evm-gpu compile fails
-          # with "lux/gpu.h: No such file or directory".
-          ref: v0.30.9
+          # interface. Pin to main SHA 9d36d6ee (post-v0.30.9): v0.30.9
+          # ships an undeclared BLS_SIG_SIZE in src/gpu_core.cpp:1569 that
+          # was fixed in commit 035a1c43. Repin once a v0.31 tag cuts.
+          ref: 9d36d6eece18d4ca1e1cfdff6783c4789549033b
           path: gpu-checkout
           fetch-depth: 1
 
@@ -804,9 +808,10 @@ jobs:
           # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
           # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
           # it when found, which puts <gpu>/include/ on the consumer
-          # interface. Without this checkout cevm's evm-gpu compile fails
-          # with "lux/gpu.h: No such file or directory".
-          ref: v0.30.9
+          # interface. Pin to main SHA 9d36d6ee (post-v0.30.9): v0.30.9
+          # ships an undeclared BLS_SIG_SIZE in src/gpu_core.cpp:1569 that
+          # was fixed in commit 035a1c43. Repin once a v0.31 tag cuts.
+          ref: 9d36d6eece18d4ca1e1cfdff6783c4789549033b
           path: gpu-checkout
           fetch-depth: 1
 
@@ -1002,9 +1007,12 @@ jobs:
             c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
           # luxcpp/gpu sibling — cevm's evm-gpu library includes <lux/gpu.h>
-          # unconditionally; pin to v0.30.9.
-          git clone --branch v0.30.9 --depth 1 \
+          # unconditionally; pin to main SHA 9d36d6ee (post-v0.30.9 BLS_SIG_SIZE
+          # fix). See linux-amd64 job comment for rationale.
+          git clone --filter=tree:0 \
             https://github.com/luxcpp/gpu.git "${RUNNER_WORKSPACE}/gpu"
+          git -C "${RUNNER_WORKSPACE}/gpu" checkout \
+            9d36d6eece18d4ca1e1cfdff6783c4789549033b
           test -f "${RUNNER_WORKSPACE}/gpu/include/lux/gpu.h"
 
       - name: Cache Hunter packages
@@ -1115,9 +1123,12 @@ jobs:
             c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
           # luxcpp/gpu sibling — cevm's evm-gpu library includes <lux/gpu.h>
-          # unconditionally; pin to v0.30.9.
-          git clone --branch v0.30.9 --depth 1 \
+          # unconditionally; pin to main SHA 9d36d6ee (post-v0.30.9 BLS_SIG_SIZE
+          # fix). See linux-amd64 job comment for rationale.
+          git clone --filter=tree:0 \
             https://github.com/luxcpp/gpu.git "${RUNNER_WORKSPACE}/gpu"
+          git -C "${RUNNER_WORKSPACE}/gpu" checkout \
+            9d36d6eece18d4ca1e1cfdff6783c4789549033b
           test -f "${RUNNER_WORKSPACE}/gpu/include/lux/gpu.h"
 
       - name: Cache Hunter packages
