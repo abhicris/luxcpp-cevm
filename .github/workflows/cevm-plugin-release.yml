@@ -94,6 +94,14 @@ jobs:
           path: zap-cpp-core
           fetch-depth: 1
 
+      - name: Checkout luxcpp/crypto
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/crypto
+          ref: v1.4.2
+          path: crypto-checkout
+          fetch-depth: 1
+
       - name: Show toolchain
         run: |
           uname -a
@@ -115,6 +123,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/.hunter"
           docker run --rm \
             -v "$PWD":/src \
+            -v "$PWD/crypto-checkout":/crypto \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e HUNTER_ROOT=/root/.hunter \
             quay.io/pypa/manylinux_2_28_x86_64 \
@@ -128,6 +137,11 @@ jobs:
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j\$(nproc)
+              # luxcpp/crypto is mounted at /crypto so cevm's
+              # _LUX_CRYPTO_DIR=/src/lib/cevm_precompiles/../../../crypto=/crypto
+              # resolves to a real tree (canonical bls/kzg/sha256 sources +
+              # blst.cmake). Sanity check before invoking cevm cmake.
+              test -f /crypto/bls/test/cmake/blst.cmake
               cmake -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -226,6 +240,14 @@ jobs:
           path: zap-cpp-core
           fetch-depth: 1
 
+      - name: Checkout luxcpp/crypto
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/crypto
+          ref: v1.4.2
+          path: crypto-checkout
+          fetch-depth: 1
+
       - name: Cache Hunter packages
         uses: actions/cache@v4
         with:
@@ -239,6 +261,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/.hunter"
           docker run --rm \
             -v "$PWD":/src \
+            -v "$PWD/crypto-checkout":/crypto \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e HUNTER_ROOT=/root/.hunter \
             quay.io/pypa/manylinux_2_28_aarch64 \
@@ -252,6 +275,8 @@ jobs:
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j\$(nproc)
+              # luxcpp/crypto sibling tree mounted at /crypto.
+              test -f /crypto/bls/test/cmake/blst.cmake
               cmake -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -320,6 +345,14 @@ jobs:
           path: zap-cpp-core
           fetch-depth: 1
 
+      - name: Checkout luxcpp/crypto
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/crypto
+          ref: v1.4.2
+          path: crypto-checkout
+          fetch-depth: 1
+
       - name: Cache Hunter packages (arm64-cross)
         uses: actions/cache@v4
         with:
@@ -339,6 +372,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/.hunter"
           docker run --rm \
             -v "$PWD":/src \
+            -v "$PWD/crypto-checkout":/crypto \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e HUNTER_ROOT=/root/.hunter \
             debian:bookworm \
@@ -352,11 +386,15 @@ jobs:
               # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
               # so cevm's find_package(lux-zap-core 0.1 CONFIG) succeeds. Built
               # with host gcc since it's header-only — no toolchain dependency.
-              cmake -S zap-cpp-core -B zap-cpp-core/build \
+              # -G Ninja: debian:bookworm apt-installs ninja-build but NOT make,
+              # so the default Unix Makefiles generator can't bootstrap.
+              cmake -S zap-cpp-core -B zap-cpp-core/build -G Ninja \
                 -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j\$(nproc)
+              # luxcpp/crypto sibling tree mounted at /crypto.
+              test -f /crypto/bls/test/cmake/blst.cmake
               cmake -B build-arm64 -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -453,6 +491,14 @@ jobs:
           path: zap-cpp-core
           fetch-depth: 1
 
+      - name: Checkout luxcpp/crypto
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/crypto
+          ref: v1.4.2
+          path: crypto-checkout
+          fetch-depth: 1
+
       - name: Cache osxcross + Apple SDK
         uses: actions/cache@v4
         with:
@@ -485,6 +531,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/.osxcross" "${{ github.workspace }}/.hunter"
           docker run --rm \
             -v "$PWD":/src \
+            -v "$PWD/crypto-checkout":/crypto \
             -v "${{ github.workspace }}/.osxcross":/root/osxcross \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e OSXCROSS_SDK_REF \
@@ -504,16 +551,19 @@ jobs:
               fi
               # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
               # so cevm find_package succeeds. install-osxcross.sh apt-installed
-              # cmake; if cache is warm we still need cmake on PATH:
-              if ! command -v cmake >/dev/null 2>&1; then
+              # cmake + ninja; if cache is warm we still need them on PATH:
+              if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
                 apt-get update -q
                 apt-get install -qy --no-install-recommends ca-certificates cmake ninja-build
               fi
-              cmake -S zap-cpp-core -B zap-cpp-core/build \
+              # -G Ninja: debian:bookworm has ninja-build but not make.
+              cmake -S zap-cpp-core -B zap-cpp-core/build -G Ninja \
                 -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j$(nproc)
+              # luxcpp/crypto sibling tree mounted at /crypto.
+              test -f /crypto/bls/test/cmake/blst.cmake
               # shellcheck disable=SC1091
               . /root/osxcross/osxcrossenv
               export OSXCROSS_TARGET="x86_64-apple-${OSXCROSS_TARGET_OS}"
@@ -602,6 +652,14 @@ jobs:
           path: zap-cpp-core
           fetch-depth: 1
 
+      - name: Checkout luxcpp/crypto
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/crypto
+          ref: v1.4.2
+          path: crypto-checkout
+          fetch-depth: 1
+
       - name: Cache osxcross + Apple SDK
         uses: actions/cache@v4
         with:
@@ -634,6 +692,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/.osxcross" "${{ github.workspace }}/.hunter"
           docker run --rm \
             -v "$PWD":/src \
+            -v "$PWD/crypto-checkout":/crypto \
             -v "${{ github.workspace }}/.osxcross":/root/osxcross \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e OSXCROSS_SDK_REF \
@@ -652,16 +711,19 @@ jobs:
               fi
               # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
               # so cevm find_package succeeds. install-osxcross.sh apt-installed
-              # cmake; if cache is warm we still need cmake on PATH:
-              if ! command -v cmake >/dev/null 2>&1; then
+              # cmake + ninja; if cache is warm we still need them on PATH:
+              if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
                 apt-get update -q
                 apt-get install -qy --no-install-recommends ca-certificates cmake ninja-build
               fi
-              cmake -S zap-cpp-core -B zap-cpp-core/build \
+              # -G Ninja: debian:bookworm has ninja-build but not make.
+              cmake -S zap-cpp-core -B zap-cpp-core/build -G Ninja \
                 -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
                 -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
                 -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
               cmake --build zap-cpp-core/build --target install -j$(nproc)
+              # luxcpp/crypto sibling tree mounted at /crypto.
+              test -f /crypto/bls/test/cmake/blst.cmake
               # shellcheck disable=SC1091
               . /root/osxcross/osxcrossenv
               export OSXCROSS_TARGET="arm64-apple-${OSXCROSS_TARGET_OS}"
@@ -756,6 +818,19 @@ jobs:
           path: zap-cpp-core
           fetch-depth: 1
 
+      - name: Checkout luxcpp/crypto sibling tree
+        # Native macOS jobs build cevm directly on the host, so the
+        # _LUX_CRYPTO_DIR=<cevm>/../../../crypto path resolves outside
+        # ${{ github.workspace }}. actions/checkout's `path:` is workspace-
+        # confined, so clone luxcpp/crypto via git into $RUNNER_WORKSPACE
+        # which is the parent of github.workspace.
+        run: |
+          set -eux
+          rm -rf "${RUNNER_WORKSPACE}/crypto"
+          git clone --branch v1.4.2 --depth 1 \
+            https://github.com/luxcpp/crypto.git "${RUNNER_WORKSPACE}/crypto"
+          test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
+
       - name: Cache Hunter packages
         uses: actions/cache@v4
         with:
@@ -842,6 +917,14 @@ jobs:
           ref: v0.1.0
           path: zap-cpp-core
           fetch-depth: 1
+
+      - name: Checkout luxcpp/crypto sibling tree
+        run: |
+          set -eux
+          rm -rf "${RUNNER_WORKSPACE}/crypto"
+          git clone --branch v1.4.2 --depth 1 \
+            https://github.com/luxcpp/crypto.git "${RUNNER_WORKSPACE}/crypto"
+          test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
 
       - name: Cache Hunter packages
         uses: actions/cache@v4
