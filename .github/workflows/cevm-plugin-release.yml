@@ -86,6 +86,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Show toolchain
         run: |
           uname -a
@@ -113,10 +121,18 @@ jobs:
             bash -c "
               set -eux
               cd /src
+              # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
+              # so cevm's find_package(lux-zap-core 0.1 CONFIG) succeeds.
+              cmake -S zap-cpp-core -B zap-cpp-core/build \
+                -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
+                -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+                -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+              cmake --build zap-cpp-core/build --target install -j\$(nproc)
               cmake -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
                 -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_PREFIX_PATH=/src/.zap-install \
                 -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'
               cmake --build build --target cevm -j\$(nproc)
               file build/bin/cevm
@@ -202,6 +218,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Cache Hunter packages
         uses: actions/cache@v4
         with:
@@ -221,10 +245,18 @@ jobs:
             bash -c "
               set -eux
               cd /src
+              # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
+              # so cevm's find_package(lux-zap-core 0.1 CONFIG) succeeds.
+              cmake -S zap-cpp-core -B zap-cpp-core/build \
+                -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
+                -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+                -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+              cmake --build zap-cpp-core/build --target install -j\$(nproc)
               cmake -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
                 -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_PREFIX_PATH=/src/.zap-install \
                 -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'
               cmake --build build --target cevm -j\$(nproc)
               file build/bin/cevm
@@ -280,6 +312,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Cache Hunter packages (arm64-cross)
         uses: actions/cache@v4
         with:
@@ -309,6 +349,14 @@ jobs:
                 ca-certificates cmake ninja-build git \
                 g++-aarch64-linux-gnu
               cd /src
+              # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
+              # so cevm's find_package(lux-zap-core 0.1 CONFIG) succeeds. Built
+              # with host gcc since it's header-only — no toolchain dependency.
+              cmake -S zap-cpp-core -B zap-cpp-core/build \
+                -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
+                -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+                -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+              cmake --build zap-cpp-core/build --target install -j\$(nproc)
               cmake -B build-arm64 -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
@@ -317,6 +365,7 @@ jobs:
                 -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
                 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
                 -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+                -DCMAKE_PREFIX_PATH=/src/.zap-install \
                 -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'
               cmake --build build-arm64 --target cevm -j\$(nproc)
               file build-arm64/bin/cevm
@@ -396,6 +445,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Cache osxcross + Apple SDK
         uses: actions/cache@v4
         with:
@@ -445,6 +502,18 @@ jobs:
               if [ ! -x /root/osxcross/target/bin/x86_64-apple-${OSXCROSS_TARGET_OS}-clang ]; then
                 bash .github/scripts/install-osxcross.sh
               fi
+              # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
+              # so cevm find_package succeeds. install-osxcross.sh apt-installed
+              # cmake; if cache is warm we still need cmake on PATH:
+              if ! command -v cmake >/dev/null 2>&1; then
+                apt-get update -q
+                apt-get install -qy --no-install-recommends ca-certificates cmake ninja-build
+              fi
+              cmake -S zap-cpp-core -B zap-cpp-core/build \
+                -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
+                -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+                -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+              cmake --build zap-cpp-core/build --target install -j$(nproc)
               # shellcheck disable=SC1091
               . /root/osxcross/osxcrossenv
               export OSXCROSS_TARGET="x86_64-apple-${OSXCROSS_TARGET_OS}"
@@ -452,7 +521,8 @@ jobs:
                 -DCMAKE_TOOLCHAIN_FILE=/src/cmake/toolchains/darwin-amd64-osxcross.cmake \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
-                -DBUILD_SHARED_LIBS=OFF
+                -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_PREFIX_PATH=/src/.zap-install
               cmake --build build-darwin-amd64 --target cevm -j$(nproc)
               file build-darwin-amd64/bin/cevm | tee /tmp/file.txt
               grep -q "Mach-O.*x86_64" /tmp/file.txt
@@ -524,6 +594,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Cache osxcross + Apple SDK
         uses: actions/cache@v4
         with:
@@ -572,6 +650,18 @@ jobs:
               if [ ! -x /root/osxcross/target/bin/arm64-apple-${OSXCROSS_TARGET_OS}-clang ]; then
                 bash .github/scripts/install-osxcross.sh
               fi
+              # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
+              # so cevm find_package succeeds. install-osxcross.sh apt-installed
+              # cmake; if cache is warm we still need cmake on PATH:
+              if ! command -v cmake >/dev/null 2>&1; then
+                apt-get update -q
+                apt-get install -qy --no-install-recommends ca-certificates cmake ninja-build
+              fi
+              cmake -S zap-cpp-core -B zap-cpp-core/build \
+                -DCMAKE_INSTALL_PREFIX=/src/.zap-install \
+                -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+                -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+              cmake --build zap-cpp-core/build --target install -j$(nproc)
               # shellcheck disable=SC1091
               . /root/osxcross/osxcrossenv
               export OSXCROSS_TARGET="arm64-apple-${OSXCROSS_TARGET_OS}"
@@ -579,7 +669,8 @@ jobs:
                 -DCMAKE_TOOLCHAIN_FILE=/src/cmake/toolchains/darwin-arm64-osxcross.cmake \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCEVM_TESTING=OFF \
-                -DBUILD_SHARED_LIBS=OFF
+                -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_PREFIX_PATH=/src/.zap-install
               cmake --build build-darwin-arm64 --target cevm -j$(nproc)
               file build-darwin-arm64/bin/cevm | tee /tmp/file.txt
               grep -q "Mach-O.*arm64" /tmp/file.txt
@@ -657,6 +748,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Cache Hunter packages
         uses: actions/cache@v4
         with:
@@ -665,12 +764,21 @@ jobs:
           restore-keys: |
             hunter-darwin-amd64-
 
+      - name: Build + install lux-zap-core
+        run: |
+          cmake -S zap-cpp-core -B zap-cpp-core/build \
+            -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/.zap-install" \
+            -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+            -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+          cmake --build zap-cpp-core/build --target install -j$(sysctl -n hw.logicalcpu)
+
       - name: Build
         run: |
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCEVM_TESTING=OFF \
             -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_PREFIX_PATH="${{ github.workspace }}/.zap-install" \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
           cmake --build build --target cevm -j$(sysctl -n hw.logicalcpu)
@@ -727,6 +835,14 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
       - name: Cache Hunter packages
         uses: actions/cache@v4
         with:
@@ -735,12 +851,21 @@ jobs:
           restore-keys: |
             hunter-darwin-arm64-
 
+      - name: Build + install lux-zap-core
+        run: |
+          cmake -S zap-cpp-core -B zap-cpp-core/build \
+            -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/.zap-install" \
+            -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+            -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+          cmake --build zap-cpp-core/build --target install -j$(sysctl -n hw.logicalcpu)
+
       - name: Build
         run: |
           cmake -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCEVM_TESTING=OFF \
             -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_PREFIX_PATH="${{ github.workspace }}/.zap-install" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
           cmake --build build --target cevm -j$(sysctl -n hw.logicalcpu)
