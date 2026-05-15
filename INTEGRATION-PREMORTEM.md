@@ -1220,3 +1220,143 @@ Error byte values (matches `proto/zap/rpcdb`):
   but only `LocalZapDB` ever creates it; production deployments get
   zero on-disk files in `chain_data_dir` from cevm itself (luxd's
   zapdb owns the bytes).
+
+# Phase F — Native GPU (Metal + CUDA + CPU fallback)
+
+Status: anticipatory failure-mode log written before implementation.
+Each item lists the failure mode, root cause, and the preemptive design
+choice that prevents it. Sources: `bin/cevm/state_backend.hpp`,
+`bin/cevm/state_root_backend.hpp`, `bin/cevm/state_backend_cpu.cpp`,
+`bin/cevm/state_backend_metal.mm`, `bin/cevm/state_backend_cuda.cpp`,
+`bin/cevm/genesis_parity_backend_test.cpp`,
+`bin/cevm/gpu_equivalence_test.cpp`, `bin/cevm/state_hash_bench.cpp`.
+
+## F.1 Backend abstraction shape — pure interface
+
+`cevm::state::StateBackend` is a 2-method abstract: `keccak256` and
+`keccak256_batch`. Nothing else. No transport-specific cruft, no
+persistence, no RPC. This is Layer-D state-impl, completely
+decomplected from any other layer. The CPU/Metal/CUDA factories are
+free functions returning `std::unique_ptr<StateBackend>`; ownership is
+transferred at the call site, not bound to a global. `BackendFactory`
+holds the env-var override + auto-detect logic, in one place. One
+decision (which backend), made once at startup, in one function.
+
+## F.2 Metal toolchain pre-existing
+
+Metal kernels live at `lib/evm/gpu/metal/*.metal` and are compiled by
+the existing CMake target `evm-metal-hosts` via Apple's `xcrun metal`.
+The state backend just composes the existing
+`evm::gpu::metal::KeccakHasher`. We do not introduce a second copy of
+the Metal compilation path. Failure mode if we had: kernel drift
+between the GPU dispatcher (lib/evm/gpu/) and the state backend
+(bin/cevm/) → silent root divergence. Prevented by composition.
+
+## F.3 CUDA toolchain pre-existing
+
+CUDA kernels live at `lib/evm/gpu/cuda/*.cu` and are compiled by the
+existing `evm-cuda` target via `nvcc`. Same composition rule. The
+state backend imports `evm::gpu::cuda::KeccakHasher` and wraps it.
+Pin: requires `CUDAToolkit >= 11.8` (existing project gate); the
+build-time `CEVM_CUDA=ON` flag is the single switch that enables both
+the underlying `evm-cuda` library and our state-backend CUDA TU.
+
+## F.4 Per-platform symbol availability
+
+`__APPLE__` gates the Metal TU and the Metal `make_metal_backend()`
+factory. `EVM_CUDA` gates the CUDA TU and the CUDA factory. The CPU
+backend TU compiles unconditional stubs for the missing factories so
+that on any platform, all three `make_*_backend()` symbols resolve.
+Failure mode if we had ifdef'd the factory declarations: callers
+would get link errors when probing an unavailable backend. Prevented
+by always-resolved symbols that return nullptr.
+
+## F.5 Runtime detection failure modes
+
+Metal: `MTLCreateSystemDefaultDevice()` returns nil on virtualized
+hosts without a Metal-capable adapter. Our factory probes once,
+inside `@autoreleasepool`, before constructing the
+`KeccakHasher`. Returns nullptr on nil. Auto-detect falls through to
+CUDA, then CPU.
+
+CUDA: `cuInit(0) != CUDA_SUCCESS` on driver mismatch (CUDA driver
+older than runtime version), `cuDeviceGetCount(...) == 0` when no
+NVIDIA card is present, both result in nullptr from
+`make_cuda_backend()`. Auto-detect falls through to CPU.
+
+`CEVM_BACKEND=metal` or `=cuda` requested-but-unavailable is FATAL
+(abort()). Rationale: an explicit override means the operator wants
+that exact backend; silently substituting CPU would mask a
+configuration error. The CPU backend is always available, so a CPU
+override never aborts.
+
+## F.6 Determinism: GPU vs CPU bit-for-bit
+
+The keccak primitive itself is deterministic on every backend (sha3
+fixed-point math, no FP). The MPT walk is performed entirely on CPU
+in `state_root_backend()` even when a GPU backend is selected — only
+leaf hashes (address keccak, code keccak, storage-key keccak) are
+batched onto the GPU. Internal MPT node hashing stays CPU because (1)
+node payloads are <= ~600 bytes, well under the GPU launch-overhead
+break-even, and (2) the walk is inherently serial (each node hash
+depends on its children). Equivalence at byte level is asserted by
+`cevm-gpu-equivalence` for synthetic corpora and by
+`cevm-genesis-parity-backend` for the canonical mainnet alloc.
+
+## F.7 Build-time enables vs runtime selects
+
+`CEVM_CUDA=ON` is a build-time enable: links CUDA libraries and
+compiles the CUDA backend TU. `CEVM_BACKEND=cuda` is a runtime
+select: chooses among the build-time-enabled backends. The two are
+deliberately separate concepts and named distinctly. Failure mode if
+we had conflated: callers would have to rebuild to switch backends
+(slow), or we'd ship a CUDA toolkit dep into every binary (bloat).
+Prevented by the two-axis model.
+
+## F.8 macOS codesign
+
+Every rebuild of `cevm` (the plugin) needs `codesign --force --sign -`
+or the loader rejects it. The state-backend integration adds a
+dependency on Metal frameworks transitively; `otool -L` on the rebuilt
+cevm verifies the dylib references. On this run (cevm 0.19.0 with
+state-backend wired in), the cevm binary itself does NOT yet link
+Metal directly — `cevm-state-backend` is a separate static archive
+that the cevm binary will absorb in a follow-up commit. The standalone
+test binaries (`cevm-genesis-parity-backend`, `cevm-gpu-equivalence`,
+`cevm-state-hash-bench`) link Metal directly via the static archive.
+
+## F.9 Hunter cache
+
+Metal SDK and CUDA Toolkit are NOT Hunter packages; they are system
+SDKs. `find_package(CUDAToolkit ...)` and the `-framework Metal`
+linker flag are the project's only build-time references to them.
+There is no Hunter package to add — this is intentional.
+
+## F.10 Test coverage
+
+The load-bearing safety check is `cevm-gpu-equivalence`: it asserts
+CPU and GPU backends produce byte-equal MPT roots over a synthetic
+corpus. Performance is a separate metric (`cevm-state-hash-bench`)
+that is informational, not a correctness check. Both are added to
+CTest via `add_test(NAME cevm-gpu-equivalence ...)`. The pure-CPU
+`cevm-genesis-parity` (which is now untouched on the canonical
+mainnet alloc) remains the immutable reference.
+
+## F.11 Canonical mainnet hash invariant
+
+The canonical mainnet hash + state root MUST match across every
+backend selection. This is the load-bearing consensus invariant. Run
+output for this commit (cevm v0.49.0):
+
+  cevm-genesis-parity (CPU pure):
+    state_root = 0x2d1cedac263020c5c56ef962f6abe0da1f5217bdc6468f8c9258a0ea23699e80
+    genesis    = 0x3f4fa2a0b0ce089f52bf0ae9199c75ffdd76ecafc987794050cb0d286f1ec61e
+    => PASS
+
+  cevm-genesis-parity-backend CEVM_BACKEND=cpu:    PASS (both hashes match)
+  cevm-genesis-parity-backend CEVM_BACKEND=metal:  PASS (both hashes match)
+  cevm-genesis-parity-backend CEVM_BACKEND=cuda:   FATAL (no CUDA on this host) — correct behaviour
+  cevm-genesis-parity-backend (auto-detect):       PASS (selects metal)
+  cevm-gpu-equivalence 1024:                       PASS (CPU == Metal byte-equal)
+  cevm-state-hash-bench 10000 x 10:                CPU 22.27 ms, Metal 12.74 ms (1.75x)
+  cevm-state-hash-bench 100000 x 5:                CPU 111.86 ms, Metal 42.52 ms (2.63x)

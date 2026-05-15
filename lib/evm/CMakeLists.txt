@@ -1003,6 +1003,86 @@ target_include_directories(cevm-genesis-parity PRIVATE
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
 )
 
+# Phase F — Native GPU state-backend abstraction.
+#
+# Three backends behind one interface (cevm::state::StateBackend):
+#   - CpuStateBackend (always)        bin/cevm/state_backend_cpu.cpp
+#   - MetalStateBackend (APPLE)       bin/cevm/state_backend_metal.mm
+#   - CudaStateBackend (CEVM_CUDA)    bin/cevm/state_backend_cuda.cpp
+# Selected at runtime by BackendFactory::create(); env override CEVM_BACKEND.
+# Composes the existing evm-metal-hosts (KeccakHasher) and evm-cuda
+# (KeccakHasher) hosts so the kernel set is reused, not duplicated.
+add_library(cevm-state-backend STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_backend.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_root_backend.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_backend_cpu.cpp
+)
+target_compile_features(cevm-state-backend PUBLIC cxx_std_20)
+target_link_libraries(cevm-state-backend PUBLIC cevm::precompiles evmc::evmc intx::intx)
+target_include_directories(cevm-state-backend PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm>
+    $<BUILD_INTERFACE:${include_dir}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+)
+if(APPLE)
+    target_sources(cevm-state-backend PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_backend_metal.mm
+    )
+    target_link_libraries(cevm-state-backend PUBLIC evm-metal-hosts)
+    target_link_libraries(cevm-state-backend PUBLIC
+        "-framework Metal" "-framework Foundation"
+    )
+endif()
+if(CEVM_CUDA)
+    target_sources(cevm-state-backend PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_backend_cuda.cpp
+    )
+    target_compile_definitions(cevm-state-backend PUBLIC EVM_CUDA)
+    target_link_libraries(cevm-state-backend PUBLIC evm-cuda)
+    target_link_libraries(cevm-state-backend PUBLIC CUDA::cudart CUDA::cuda_driver)
+endif()
+
+# Phase F — backend-aware companion to cevm-genesis-parity. Same canonical
+# mainnet alloc, same canonical state root + genesis hash, but routed
+# through the backend abstraction so CEVM_BACKEND={cpu,metal,cuda} can be
+# verified end-to-end.
+add_executable(cevm-genesis-parity-backend
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/genesis_parity_backend_test.cpp
+)
+target_compile_features(cevm-genesis-parity-backend PRIVATE cxx_std_20)
+target_link_libraries(cevm-genesis-parity-backend PRIVATE cevm-state-backend)
+target_include_directories(cevm-genesis-parity-backend PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${include_dir}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+)
+
+# Phase F — synthetic-corpus equivalence harness (CPU == GPU MPT root).
+add_executable(cevm-gpu-equivalence
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/gpu_equivalence_test.cpp
+)
+target_compile_features(cevm-gpu-equivalence PRIVATE cxx_std_20)
+target_link_libraries(cevm-gpu-equivalence PRIVATE cevm-state-backend)
+target_include_directories(cevm-gpu-equivalence PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${include_dir}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+)
+add_test(NAME cevm-gpu-equivalence COMMAND cevm-gpu-equivalence 256)
+
+# Phase F — batched-keccak throughput bench (CPU vs GPU).
+add_executable(cevm-state-hash-bench
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_hash_bench.cpp
+)
+target_compile_features(cevm-state-hash-bench PRIVATE cxx_std_20)
+target_link_libraries(cevm-state-hash-bench PRIVATE cevm-state-backend)
+target_include_directories(cevm-state-hash-bench PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${include_dir}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+)
+
 # Unified GPU pipeline test (consensus + EVM + FHE on same device)
 if(APPLE AND LUXCPP_GPU_FOUND)
     add_executable(evm-test-unified gpu/test_unified.cpp)
