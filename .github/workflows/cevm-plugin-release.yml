@@ -106,6 +106,20 @@ jobs:
           path: crypto-checkout
           fetch-depth: 1
 
+      - name: Checkout luxcpp/gpu
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/gpu
+          # cevm's lib/evm/gpu/gpu_state_hasher.hpp unconditionally includes
+          # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
+          # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
+          # it when found, which puts <gpu>/include/ on the consumer
+          # interface. Without this checkout cevm's evm-gpu compile fails
+          # with "lux/gpu.h: No such file or directory".
+          ref: v0.30.9
+          path: gpu-checkout
+          fetch-depth: 1
+
       - name: Show toolchain
         run: |
           uname -a
@@ -128,6 +142,7 @@ jobs:
           docker run --rm \
             -v "$PWD":/src \
             -v "$PWD/crypto-checkout":/crypto \
+            -v "$PWD/gpu-checkout":/gpu \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e HUNTER_ROOT=/root/.hunter \
             quay.io/pypa/manylinux_2_28_x86_64 \
@@ -146,6 +161,10 @@ jobs:
               # resolves to a real tree (canonical bls/kzg/sha256 sources +
               # blst.cmake). Sanity check before invoking cevm cmake.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # luxcpp/gpu mounted at /gpu so cevm lib/evm/CMakeLists.txt
+              # detects it and add_subdirectory pulls it in, putting
+              # <gpu>/include/lux/gpu.h on the evm-gpu interface.
+              test -f /gpu/include/lux/gpu.h
               # Configure crypto so kzg/CMakeLists.txt generates
               # /crypto/build/kzg/trusted_setup.inc.h (consumed by
               # crypto/kzg/cpp/kzg_blob.cpp which cevm compiles directly)
@@ -267,6 +286,20 @@ jobs:
           path: crypto-checkout
           fetch-depth: 1
 
+      - name: Checkout luxcpp/gpu
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/gpu
+          # cevm's lib/evm/gpu/gpu_state_hasher.hpp unconditionally includes
+          # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
+          # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
+          # it when found, which puts <gpu>/include/ on the consumer
+          # interface. Without this checkout cevm's evm-gpu compile fails
+          # with "lux/gpu.h: No such file or directory".
+          ref: v0.30.9
+          path: gpu-checkout
+          fetch-depth: 1
+
       - name: Cache Hunter packages
         uses: actions/cache@v4
         with:
@@ -281,6 +314,7 @@ jobs:
           docker run --rm \
             -v "$PWD":/src \
             -v "$PWD/crypto-checkout":/crypto \
+            -v "$PWD/gpu-checkout":/gpu \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e HUNTER_ROOT=/root/.hunter \
             quay.io/pypa/manylinux_2_28_aarch64 \
@@ -296,6 +330,10 @@ jobs:
               cmake --build zap-cpp-core/build --target install -j\$(nproc)
               # luxcpp/crypto sibling tree mounted at /crypto.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # luxcpp/gpu mounted at /gpu so cevm lib/evm/CMakeLists.txt
+              # detects it and add_subdirectory pulls it in, putting
+              # <gpu>/include/lux/gpu.h on the evm-gpu interface.
+              test -f /gpu/include/lux/gpu.h
               # Configure crypto: generates kzg/trusted_setup.inc.h and
               # populates _deps/luxfi_c_kzg_4844-src/ (consumed by cevm).
               cmake -S /crypto -B /crypto/build \
@@ -383,6 +421,20 @@ jobs:
           path: crypto-checkout
           fetch-depth: 1
 
+      - name: Checkout luxcpp/gpu
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/gpu
+          # cevm's lib/evm/gpu/gpu_state_hasher.hpp unconditionally includes
+          # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
+          # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
+          # it when found, which puts <gpu>/include/ on the consumer
+          # interface. Without this checkout cevm's evm-gpu compile fails
+          # with "lux/gpu.h: No such file or directory".
+          ref: v0.30.9
+          path: gpu-checkout
+          fetch-depth: 1
+
       - name: Cache Hunter packages (arm64-cross)
         uses: actions/cache@v4
         with:
@@ -403,6 +455,7 @@ jobs:
           docker run --rm \
             -v "$PWD":/src \
             -v "$PWD/crypto-checkout":/crypto \
+            -v "$PWD/gpu-checkout":/gpu \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e HUNTER_ROOT=/root/.hunter \
             debian:bookworm \
@@ -429,6 +482,10 @@ jobs:
               # generation + FetchContent populate succeed; the generated
               # header is consumed by the cross-built cevm objects.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # luxcpp/gpu mounted at /gpu so cevm lib/evm/CMakeLists.txt
+              # detects it and add_subdirectory pulls it in, putting
+              # <gpu>/include/lux/gpu.h on the evm-gpu interface.
+              test -f /gpu/include/lux/gpu.h
               cmake -S /crypto -B /crypto/build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCRYPTO_BUILD_TESTS=OFF
@@ -542,6 +599,20 @@ jobs:
           path: crypto-checkout
           fetch-depth: 1
 
+      - name: Checkout luxcpp/gpu
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/gpu
+          # cevm's lib/evm/gpu/gpu_state_hasher.hpp unconditionally includes
+          # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
+          # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
+          # it when found, which puts <gpu>/include/ on the consumer
+          # interface. Without this checkout cevm's evm-gpu compile fails
+          # with "lux/gpu.h: No such file or directory".
+          ref: v0.30.9
+          path: gpu-checkout
+          fetch-depth: 1
+
       - name: Cache osxcross + Apple SDK
         uses: actions/cache@v4
         with:
@@ -575,6 +646,7 @@ jobs:
           docker run --rm \
             -v "$PWD":/src \
             -v "$PWD/crypto-checkout":/crypto \
+            -v "$PWD/gpu-checkout":/gpu \
             -v "${{ github.workspace }}/.osxcross":/root/osxcross \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e OSXCROSS_SDK_REF \
@@ -611,6 +683,10 @@ jobs:
               # header is consumed by the osxcross-built cevm objects via
               # cevm_bls_kzg_canonical_cpu include paths.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # luxcpp/gpu mounted at /gpu so cevm lib/evm/CMakeLists.txt
+              # detects it and add_subdirectory pulls it in, putting
+              # <gpu>/include/lux/gpu.h on the evm-gpu interface.
+              test -f /gpu/include/lux/gpu.h
               # Need g++ to satisfy crypto project(... LANGUAGES C CXX).
               if ! command -v g++ >/dev/null 2>&1; then
                 apt-get install -qy --no-install-recommends g++
@@ -720,6 +796,20 @@ jobs:
           path: crypto-checkout
           fetch-depth: 1
 
+      - name: Checkout luxcpp/gpu
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/gpu
+          # cevm's lib/evm/gpu/gpu_state_hasher.hpp unconditionally includes
+          # <lux/gpu.h>. cevm's lib/evm/CMakeLists.txt looks for luxcpp/gpu
+          # at ${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu and add_subdirectory's
+          # it when found, which puts <gpu>/include/ on the consumer
+          # interface. Without this checkout cevm's evm-gpu compile fails
+          # with "lux/gpu.h: No such file or directory".
+          ref: v0.30.9
+          path: gpu-checkout
+          fetch-depth: 1
+
       - name: Cache osxcross + Apple SDK
         uses: actions/cache@v4
         with:
@@ -753,6 +843,7 @@ jobs:
           docker run --rm \
             -v "$PWD":/src \
             -v "$PWD/crypto-checkout":/crypto \
+            -v "$PWD/gpu-checkout":/gpu \
             -v "${{ github.workspace }}/.osxcross":/root/osxcross \
             -v "${{ github.workspace }}/.hunter":/root/.hunter \
             -e OSXCROSS_SDK_REF \
@@ -787,6 +878,10 @@ jobs:
               # generation + FetchContent populate succeed; the generated
               # header is consumed by the osxcross-built cevm objects.
               test -f /crypto/bls/test/cmake/blst.cmake
+              # luxcpp/gpu mounted at /gpu so cevm lib/evm/CMakeLists.txt
+              # detects it and add_subdirectory pulls it in, putting
+              # <gpu>/include/lux/gpu.h on the evm-gpu interface.
+              test -f /gpu/include/lux/gpu.h
               if ! command -v g++ >/dev/null 2>&1; then
                 apt-get install -qy --no-install-recommends g++
               fi
@@ -897,7 +992,7 @@ jobs:
         # which is the parent of github.workspace.
         run: |
           set -eux
-          rm -rf "${RUNNER_WORKSPACE}/crypto"
+          rm -rf "${RUNNER_WORKSPACE}/crypto" "${RUNNER_WORKSPACE}/gpu"
           # Pin to main SHA c2d7963e (post-v1.4.2). See linux-amd64 job
           # comment for rationale. Two-step (clone + checkout) since
           # `git clone --depth 1` cannot target an arbitrary SHA.
@@ -906,6 +1001,11 @@ jobs:
           git -C "${RUNNER_WORKSPACE}/crypto" checkout \
             c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
+          # luxcpp/gpu sibling — cevm's evm-gpu library includes <lux/gpu.h>
+          # unconditionally; pin to v0.30.9.
+          git clone --branch v0.30.9 --depth 1 \
+            https://github.com/luxcpp/gpu.git "${RUNNER_WORKSPACE}/gpu"
+          test -f "${RUNNER_WORKSPACE}/gpu/include/lux/gpu.h"
 
       - name: Cache Hunter packages
         uses: actions/cache@v4
@@ -1005,7 +1105,7 @@ jobs:
       - name: Checkout luxcpp/crypto sibling tree
         run: |
           set -eux
-          rm -rf "${RUNNER_WORKSPACE}/crypto"
+          rm -rf "${RUNNER_WORKSPACE}/crypto" "${RUNNER_WORKSPACE}/gpu"
           # Pin to main SHA c2d7963e (post-v1.4.2). See linux-amd64 job
           # comment for rationale. Two-step (clone + checkout) since
           # `git clone --depth 1` cannot target an arbitrary SHA.
@@ -1014,6 +1114,11 @@ jobs:
           git -C "${RUNNER_WORKSPACE}/crypto" checkout \
             c2d7963ec5aa9661813943cca997ca4f4a2f3d65
           test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
+          # luxcpp/gpu sibling — cevm's evm-gpu library includes <lux/gpu.h>
+          # unconditionally; pin to v0.30.9.
+          git clone --branch v0.30.9 --depth 1 \
+            https://github.com/luxcpp/gpu.git "${RUNNER_WORKSPACE}/gpu"
+          test -f "${RUNNER_WORKSPACE}/gpu/include/lux/gpu.h"
 
       - name: Cache Hunter packages
         uses: actions/cache@v4
