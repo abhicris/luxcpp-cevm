@@ -97,24 +97,39 @@ The pre-existing native-Mac stub jobs `build-darwin-amd64` and
 Mac builder is registered (Phase 3); when it is, flip the var and the
 osxcross job can be turned off via `vars.LUX_BUILD_DARWIN_*_OSXCROSS == 'false'`.
 
-**Apple SDK provisioning**: the install script requires
-`OSXCROSS_SDK_URL` (env var, sourced from repo secret of the same
-name). The user must:
-- (one-time) extract `MacOSX13.3.sdk` from a licensed Xcode install
-  using osxcross's `tools/gen_sdk_package.sh`, producing
-  `MacOSX13.3.sdk.tar.xz`.
-- (one-time) host that tarball at a URL the runners can reach. Options:
-  - private GHCR generic package (`gh release create osxcross-sdk-13.3 MacOSX13.3.sdk.tar.xz`),
-  - private GCS bucket with a signed URL,
-  - private S3 bucket on hanzo.space.
-- (one-time) set repo secret `OSXCROSS_SDK_URL` to that URL on the
-  `luxfi/luxcpp` repo via `gh secret set OSXCROSS_SDK_URL`.
+**Apple SDK provisioning**: there is exactly one way to provision and
+fetch the SDK. The SDK is hosted as an OCI artifact on GHCR under the
+lux org and pulled at build time with `oras`:
+
+- Storage: `ghcr.io/luxcpp/osxcross-sdk:<tag>` (e.g. `:macosx13.3`)
+- Push: `oras push` from a Mac with a licensed Xcode install
+- Pull: `oras pull` from the CI runner, inside `install-osxcross.sh`
+- Auth: GitHub PAT with `read:packages` (CI) / `write:packages` (push)
+
+The install script consumes three CI inputs:
+- `vars.OSXCROSS_SDK_REF` — full OCI ref, e.g.
+  `ghcr.io/luxcpp/osxcross-sdk:macosx13.3`
+- `secrets.GHCR_TOKEN` — PAT with `read:packages`
+- `vars.GHCR_USER` — GitHub username matching the PAT
+
+The user must (one-time, per SDK version):
+- extract `MacOSX13.3.sdk` from a licensed Xcode install using osxcross's
+  `tools/gen_sdk_package.sh`, producing `MacOSX13.3.sdk.tar.xz`.
+- `oras push ghcr.io/luxcpp/osxcross-sdk:macosx13.3 ... MacOSX13.3.sdk.tar.xz:application/x-xz`
+- set the three CI inputs above on the `luxcpp/cevm` repo via
+  `gh secret set GHCR_TOKEN`, `gh variable set GHCR_USER`,
+  `gh variable set OSXCROSS_SDK_REF`.
 - (optional) override `vars.OSXCROSS_SDK_VERSION` (default `13.3`) and
   `vars.OSXCROSS_TARGET_OS` (default `darwin22`).
 
+The full canonical recipe lives in `docs/SDK-PROVISIONING.md`. There is
+no curl-from-URL alternative, no GCS alternative, no hanzo.space
+alternative — one and only one way to do this.
+
 License obligation: the Apple SDK can only be used by parties bound by
 the Xcode license. Since Lux Industries holds an Apple Developer
-account, that's covered. Don't redistribute the SDK tarball publicly.
+account, that's covered. The OCI artifact MUST stay private — luxcpp's
+GHCR namespace must not expose this package publicly.
 
 **rcodesign**: chosen over inline `codesign --force --sign -` because
 the latter only exists on macOS hosts. `rcodesign` is a Rust
@@ -136,10 +151,11 @@ App Store Connect API key — could even backport to Phase 2 once the
 key is provisioned).
 
 **What still needs the user (Phase 2 delta)**:
-- (1) provide & host the Apple SDK tarball, set `OSXCROSS_SDK_URL`
-  repo secret on `luxfi/luxcpp`.
-- (2) decide on hosting location (GHCR / GCS / hanzo.space).
-- (3) green-light first dispatch of `cevm-plugin-v0.1.0-rc1` once
+- (1) `oras push` the Apple SDK tarball to
+  `ghcr.io/luxcpp/osxcross-sdk:macosx13.3` (one-time per SDK version);
+  set `secrets.GHCR_TOKEN`, `vars.GHCR_USER`, and `vars.OSXCROSS_SDK_REF`
+  on `luxcpp/cevm`. Full recipe: `docs/SDK-PROVISIONING.md`.
+- (2) green-light first dispatch of `cevm-plugin-v0.1.0-rc1` once
   Lane A has a binary ready.
 
 ## 2. linux/arm64 — runner is configured but not online

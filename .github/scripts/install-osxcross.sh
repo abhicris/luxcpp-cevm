@@ -8,16 +8,27 @@
 # Phase 3 (production): bake this into ghcr.io/luxfi/osxcross-runner so
 # jobs pull a pre-warmed image. See CI-PREMORTEM.md §1 Phase 3.
 #
+# SDK distribution
+# ----------------
+# The Apple SDK is hosted as an OCI artifact on GHCR under the lux org:
+#   ghcr.io/luxcpp/osxcross-sdk:<tag>
+# It is fetched with `oras pull`. There is exactly one canonical recipe
+# (see docs/SDK-PROVISIONING.md). No curl-from-URL alternative.
+#
 # REQUIRED ENV
-#   OSXCROSS_SDK_URL   — URL to a tarball of MacOSX<ver>.sdk (e.g. .tar.xz)
-#                        the SDK MUST be obtained from a licensed Apple
-#                        developer's Xcode install. Hosting it requires
-#                        respecting Apple's SDK license.
+#   OSXCROSS_SDK_REF   — OCI ref to the SDK artifact, e.g.
+#                        ghcr.io/luxcpp/osxcross-sdk:macosx13.3
+#   GHCR_TOKEN         — GitHub PAT with read:packages scope, used to
+#                        authenticate `oras pull` against ghcr.io.
+#   GHCR_USER          — GitHub username matching the PAT.
 #
 # OPTIONAL ENV
-#   OSXCROSS_SDK_VERSION  — default "13.3" (matches Xcode 14.3, darwin22)
+#   OSXCROSS_SDK_VERSION  — default "13.3" (matches Xcode 14.3, darwin22).
+#                           Used only to compute the expected tarball
+#                           filename inside the pulled artifact.
 #   OSXCROSS_TARGET_OS    — default "darwin22"
 #   OSXCROSS_PREFIX       — default "$HOME/osxcross"
+#   ORAS_VERSION          — default "1.3.2" (latest stable, pinned)
 #   RCODESIGN_VERSION     — default "0.27.0"
 #
 # OUTPUT
@@ -27,15 +38,27 @@
 
 set -euo pipefail
 
-if [ -z "${OSXCROSS_SDK_URL:-}" ]; then
-  echo "FATAL: OSXCROSS_SDK_URL must be set." >&2
-  echo "       See CI-PREMORTEM.md §1 Phase 2 for SDK provisioning." >&2
+if [ -z "${OSXCROSS_SDK_REF:-}" ]; then
+  echo "FATAL: OSXCROSS_SDK_REF must be set." >&2
+  echo "       Expected an OCI ref like ghcr.io/luxcpp/osxcross-sdk:macosx13.3" >&2
+  echo "       See CI-PREMORTEM.md §1a and docs/SDK-PROVISIONING.md." >&2
+  exit 2
+fi
+if [ -z "${GHCR_TOKEN:-}" ]; then
+  echo "FATAL: GHCR_TOKEN must be set (PAT with read:packages)." >&2
+  echo "       See CI-PREMORTEM.md §1a and docs/SDK-PROVISIONING.md." >&2
+  exit 2
+fi
+if [ -z "${GHCR_USER:-}" ]; then
+  echo "FATAL: GHCR_USER must be set (GitHub username for the PAT)." >&2
+  echo "       See CI-PREMORTEM.md §1a and docs/SDK-PROVISIONING.md." >&2
   exit 2
 fi
 
 OSXCROSS_SDK_VERSION="${OSXCROSS_SDK_VERSION:-13.3}"
 OSXCROSS_TARGET_OS="${OSXCROSS_TARGET_OS:-darwin22}"
 OSXCROSS_PREFIX="${OSXCROSS_PREFIX:-$HOME/osxcross}"
+ORAS_VERSION="${ORAS_VERSION:-1.3.2}"
 RCODESIGN_VERSION="${RCODESIGN_VERSION:-0.27.0}"
 
 echo "==> apt deps"
@@ -46,18 +69,47 @@ apt-get install -qy --no-install-recommends \
   clang llvm libxml2-dev libssl-dev liblzma-dev zlib1g-dev libbz2-dev \
   cpio uuid-dev
 
+echo "==> install oras ${ORAS_VERSION}"
+if ! command -v oras >/dev/null 2>&1; then
+  ORAS_TARBALL="oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+  ORAS_URL="https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/${ORAS_TARBALL}"
+  curl -fsSL --retry 3 -o "/tmp/${ORAS_TARBALL}" "${ORAS_URL}"
+  tar -xzf "/tmp/${ORAS_TARBALL}" -C /usr/local/bin oras
+  chmod 0755 /usr/local/bin/oras
+fi
+oras version
+
 echo "==> clone osxcross"
 if [ ! -d "${OSXCROSS_PREFIX}/src/.git" ]; then
   git clone --depth=1 https://github.com/tpoechtrager/osxcross.git \
     "${OSXCROSS_PREFIX}/src"
 fi
 
-echo "==> stage Apple SDK from ${OSXCROSS_SDK_URL}"
+echo "==> stage Apple SDK from ${OSXCROSS_SDK_REF}"
 SDK_FILENAME="MacOSX${OSXCROSS_SDK_VERSION}.sdk.tar.xz"
-SDK_DEST="${OSXCROSS_PREFIX}/src/tarballs/${SDK_FILENAME}"
-mkdir -p "${OSXCROSS_PREFIX}/src/tarballs"
+TARBALLS_DIR="${OSXCROSS_PREFIX}/src/tarballs"
+SDK_DEST="${TARBALLS_DIR}/${SDK_FILENAME}"
+mkdir -p "${TARBALLS_DIR}"
 if [ ! -f "${SDK_DEST}" ]; then
-  curl -fsSL --retry 3 -o "${SDK_DEST}" "${OSXCROSS_SDK_URL}"
+  echo "${GHCR_TOKEN}" | oras login ghcr.io \
+    --username "${GHCR_USER}" --password-stdin
+  oras pull "${OSXCROSS_SDK_REF}" --output "${TARBALLS_DIR}"
+  # The pulled artifact MUST contain MacOSX*.sdk.tar.xz directly. If a
+  # different tag/filename was published, fail loudly so we surface the
+  # mismatch instead of silently building against the wrong SDK.
+  if [ ! -f "${SDK_DEST}" ]; then
+    PULLED=$(ls -1 "${TARBALLS_DIR}"/MacOSX*.sdk.tar.xz 2>/dev/null | head -1 || true)
+    if [ -z "${PULLED}" ]; then
+      echo "FATAL: oras pull ${OSXCROSS_SDK_REF} did not yield MacOSX*.sdk.tar.xz" >&2
+      echo "       in ${TARBALLS_DIR}. Contents:" >&2
+      ls -la "${TARBALLS_DIR}" >&2
+      exit 3
+    fi
+    echo "FATAL: pulled SDK filename ${PULLED##*/} does not match expected" >&2
+    echo "       ${SDK_FILENAME}. Either republish ${OSXCROSS_SDK_REF} with the" >&2
+    echo "       expected filename, or set OSXCROSS_SDK_VERSION to match." >&2
+    exit 3
+  fi
 fi
 ls -la "${SDK_DEST}"
 
