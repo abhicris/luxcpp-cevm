@@ -332,15 +332,17 @@ public:
     /// Set the EVM instance for nested calls.
     void set_vm(evmc_vm* vm) noexcept { vm_ = vm; }
 
-private:
-    evmc_vm* get_vm() const noexcept { return vm_; }
-
+    /// Captured EVM log emitted via LOG0..LOG4. Public so callers can copy
+    /// the records into receipts after execution.
     struct LogEntry
     {
         evmc::address addr;
         std::vector<uint8_t> data;
         std::vector<evmc::bytes32> topics;
     };
+
+private:
+    evmc_vm* get_vm() const noexcept { return vm_; }
 
     StateDB& db_;
     TxContext tx_ctx_;

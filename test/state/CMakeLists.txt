@@ -7,7 +7,10 @@ include(FetchContent)
 add_library(cevm-state STATIC)
 add_library(cevm::state ALIAS cevm-state)
 target_compile_features(cevm-state PUBLIC cxx_std_20)
-target_link_libraries(cevm-state PUBLIC cevm::precompiles evmc::evmc_cpp PRIVATE cevm)
+target_link_libraries(cevm-state PUBLIC cevm::precompiles evmc::evmc_cpp intx::intx PRIVATE evm)
+# NOTE(2026-05-14): added intx::intx to PUBLIC so cevm-state's headers (which
+# include <intx/intx.hpp> via state_diff.hpp) compile when consumed outside the
+# test/ tree.
 target_include_directories(cevm-state PUBLIC ${PROJECT_SOURCE_DIR})
 target_sources(
     cevm-state PRIVATE

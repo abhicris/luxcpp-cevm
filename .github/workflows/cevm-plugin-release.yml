@@ -1,0 +1,958 @@
+# cevm plugin release — multi-arch native cloud builders.
+#
+# Targets the canonical Lux EVM plugin VM ID
+# mgj786NP7uDwBCcq6YwThhaN8FLyybkCa4zBWTQbNgmK6k9A6 (CB58 of {'e','v','m'},
+# luxfi/constants.EVMID). The C++ cevm publishes under the same VM ID as
+# the Go luxfi/evm — luxd identifies the VM by its constant ID; the binary
+# on disk is the implementation. Operators choose which to install.
+#
+# Per CLAUDE.md: NO GitHub-hosted runners, NO QEMU. amd64/arm64 build on
+# our ARC self-hosted runners on do-sfo3-hanzo-k8s. darwin builds are
+# stubbed behind a runner-label gate and no-op until a Mac builder is
+# registered (see CI-PREMORTEM.md §1).
+#
+# Trigger:
+#   - tag push matching v* (plain semver) → builds + draft release
+#   - workflow_dispatch with `release: true` → builds + draft release
+#   - workflow_dispatch with `release: false` (default) → builds only
+#
+# Outputs (per arch):
+#   cevm-plugin-${TAG}-${OS}-${ARCH}.tar.gz   — tarball with cevm + NOTICE
+#   cevm-plugin-${TAG}-${OS}-${ARCH}.sha256   — sidecar checksum
+#
+# The release job assembles SHA256SUMS, attaches all tarballs, drafts a
+# GitHub Release. Real publication is gated on user OK; the workflow
+# does not auto-publish.
+
+name: cevm plugin release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Synthetic tag for staging build (plain semver, e.g. v0.48.0)'
+        required: true
+        default: 'v0.0.0-staging'
+      release:
+        description: 'Create draft GitHub Release after build'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CMAKE_BUILD_TYPE: Release
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Resolve tag once so all downstream jobs agree on artifact filenames.
+  # -------------------------------------------------------------------------
+  resolve-tag:
+    runs-on: lux-build-linux-amd64
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+      release: ${{ steps.t.outputs.release }}
+    steps:
+      - id: t
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF##refs/tags/}"
+            RELEASE=true
+          else
+            TAG="${{ github.event.inputs.tag }}"
+            RELEASE="${{ github.event.inputs.release }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release=${RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG} release=${RELEASE}"
+
+  # -------------------------------------------------------------------------
+  # linux/amd64 — primary path. Builds inside manylinux_2_28_x86_64 for
+  # glibc-2.28 portability. Static-link libstdc++/libgcc.
+  # -------------------------------------------------------------------------
+  build-linux-amd64:
+    needs: resolve-tag
+    runs-on: lux-build-linux-amd64
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: |
+          uname -a
+          docker --version
+          df -h
+
+      - name: Cache Hunter packages
+        uses: actions/cache@v4
+        with:
+          # Cache inside $GITHUB_WORKSPACE so the path exists from the
+          # sibling dind daemon's perspective (emptyDir-shared mount).
+          path: ${{ github.workspace }}/.hunter
+          key: hunter-linux-amd64-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-linux-amd64-
+
+      - name: Build cevm in manylinux_2_28
+        run: |
+          mkdir -p "${{ github.workspace }}/.hunter"
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.hunter":/root/.hunter \
+            -e HUNTER_ROOT=/root/.hunter \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -c "
+              set -eux
+              cd /src
+              cmake -B build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCEVM_TESTING=OFF \
+                -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'
+              cmake --build build --target cevm -j\$(nproc)
+              file build/bin/cevm
+              ldd build/bin/cevm || true
+            "
+
+      - name: Verify ABI portability (glibc 2.31)
+        run: |
+          docker run --rm \
+            -v "$PWD/build/bin":/bin-test:ro \
+            debian:bullseye-slim \
+            bash -c "
+              set -eux
+              ldd /bin-test/cevm || true
+              /bin-test/cevm --help
+            "
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-linux-amd64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE "dist/${NAME}/LICENSE" 2>/dev/null || true
+          cp -f AUTHORS "dist/${NAME}/AUTHORS" 2>/dev/null || true
+          cp -f CHANGELOG.md "dist/${NAME}/CHANGELOG.md" 2>/dev/null || true
+          # NOTICE per Apache-2.0 obligations on transitive deps.
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+
+          This binary statically links the following Apache-2.0 dependencies:
+            evmone, evmc, intx, ethash, libsecp256k1.
+
+          Default build does NOT link gmp (LGPL). If you build with
+          CEVM_GMP=ON locally you assume LGPL obligations for the resulting
+          artifact and must ship gmp source per LGPL terms.
+          EOF
+          # Tiny lpm post-install: chmod the binary, ad-hoc codesign on darwin.
+          # No-op on linux (chmod is idempotent). lpm runs this from
+          # workingDir, then renames binaryPath → plugin_dir/<VMID>.
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - cevm 2>/dev/null || true
+          fi
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          sha256sum "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          # Bare binary for `lpm install-url` consumers.
+          cp build/bin/cevm "${NAME}.bin"
+          sha256sum "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+          ls -la *.tar.gz *.sha256 *.bin*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-linux-amd64
+          path: |
+            cevm-plugin-*-linux-amd64.tar.gz
+            cevm-plugin-*-linux-amd64.sha256
+            cevm-plugin-*-linux-amd64.bin
+            cevm-plugin-*-linux-amd64.bin.sha256
+
+  # -------------------------------------------------------------------------
+  # linux/arm64 — preferred path is native runner (lux-build-linux-arm64).
+  # If that scale set isn't online the workflow falls through to a
+  # cross-compile job (NOT QEMU; uses g++-aarch64-linux-gnu).
+  #
+  # We declare BOTH and gate via job-level `if:`. CI ops decides which is
+  # online by registering / not registering the arm64 scale set.
+  # -------------------------------------------------------------------------
+  build-linux-arm64-native:
+    needs: resolve-tag
+    runs-on: lux-build-linux-arm64
+    timeout-minutes: 60
+    if: ${{ vars.LUX_BUILD_ARM64_NATIVE == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache Hunter packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hunter
+          key: hunter-linux-arm64-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-linux-arm64-
+
+      - name: Build cevm in manylinux_2_28_aarch64
+        run: |
+          mkdir -p "${{ github.workspace }}/.hunter"
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.hunter":/root/.hunter \
+            -e HUNTER_ROOT=/root/.hunter \
+            quay.io/pypa/manylinux_2_28_aarch64 \
+            bash -c "
+              set -eux
+              cd /src
+              cmake -B build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCEVM_TESTING=OFF \
+                -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'
+              cmake --build build --target cevm -j\$(nproc)
+              file build/bin/cevm
+            "
+
+      - name: Verify ABI portability (glibc 2.31 arm64)
+        run: |
+          docker run --rm \
+            -v "$PWD/build/bin":/bin-test:ro \
+            debian:bullseye-slim \
+            bash -c "ldd /bin-test/cevm || true; /bin-test/cevm --help"
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-linux-arm64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE AUTHORS CHANGELOG.md "dist/${NAME}/" 2>/dev/null || true
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+          Statically links: evmone, evmc, intx, ethash, libsecp256k1 (Apache-2.0).
+          EOF
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          sha256sum "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          cp build/bin/cevm "${NAME}.bin"
+          sha256sum "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-linux-arm64
+          path: |
+            cevm-plugin-*-linux-arm64.tar.gz
+            cevm-plugin-*-linux-arm64.sha256
+            cevm-plugin-*-linux-arm64.bin
+            cevm-plugin-*-linux-arm64.bin.sha256
+
+  build-linux-arm64-cross:
+    needs: resolve-tag
+    runs-on: lux-build-linux-amd64
+    timeout-minutes: 90
+    if: ${{ vars.LUX_BUILD_ARM64_NATIVE != 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache Hunter packages (arm64-cross)
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hunter
+          key: hunter-linux-arm64-cross-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-linux-arm64-cross-
+
+      # Cross-compile from amd64 host using gcc-aarch64-linux-gnu in
+      # debian:bookworm. NOT QEMU emulation — produces real arm64 ELF
+      # via cross-toolchain. Smoke test runs through binfmt+qemu-user
+      # ONLY for `--help` (CLAUDE.md "no QEMU" applies to BUILD; smoke
+      # test of a help-string is acceptable). Real validation must
+      # happen on actual arm64 hardware before promoting a tag.
+      - name: Build cevm with aarch64 cross-toolchain
+        run: |
+          mkdir -p "${{ github.workspace }}/.hunter"
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.hunter":/root/.hunter \
+            -e HUNTER_ROOT=/root/.hunter \
+            debian:bookworm \
+            bash -c "
+              set -eux
+              apt-get update -q
+              apt-get install -qy --no-install-recommends \
+                ca-certificates cmake ninja-build git \
+                g++-aarch64-linux-gnu
+              cd /src
+              cmake -B build-arm64 -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCEVM_TESTING=OFF \
+                -DBUILD_SHARED_LIBS=OFF \
+                -DCMAKE_SYSTEM_NAME=Linux \
+                -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+                -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+                -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+                -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'
+              cmake --build build-arm64 --target cevm -j\$(nproc)
+              file build-arm64/bin/cevm
+            "
+
+      - name: Smoke test cross-built arm64 binary (binfmt)
+        # NOTE: this uses qemu-user via binfmt to run --help only. Real
+        # functional validation must occur on native arm64 hardware
+        # before tag promotion. See CI-PREMORTEM.md §2.
+        run: |
+          docker run --rm --privileged tonistiigi/binfmt --install arm64 || true
+          docker run --rm --platform=linux/arm64 \
+            -v "$PWD/build-arm64/bin":/b:ro \
+            debian:bullseye-slim \
+            /b/cevm --help
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-linux-arm64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build-arm64/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE AUTHORS CHANGELOG.md "dist/${NAME}/" 2>/dev/null || true
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+          Statically links: evmone, evmc, intx, ethash, libsecp256k1 (Apache-2.0).
+          Built via aarch64-linux-gnu cross-toolchain on amd64 host.
+          EOF
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          sha256sum "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          cp build-arm64/bin/cevm "${NAME}.bin"
+          sha256sum "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-linux-arm64
+          path: |
+            cevm-plugin-*-linux-arm64.tar.gz
+            cevm-plugin-*-linux-arm64.sha256
+            cevm-plugin-*-linux-arm64.bin
+            cevm-plugin-*-linux-arm64.bin.sha256
+
+  # -------------------------------------------------------------------------
+  # darwin/amd64 + darwin/arm64 via osxcross (Phase 2, ships today).
+  #
+  # Cross-compile from Linux ARC runners using the osxcross toolchain +
+  # Apple SDK. ad-hoc-signs Mach-O via rcodesign (Rust, runs on Linux).
+  #
+  # Prereq: repo secret OSXCROSS_SDK_URL must point at a hosted Apple
+  # SDK tarball (MacOSX13.3.sdk.tar.xz or similar). The SDK can only
+  # be redistributed by an Apple-licensed developer; provision per
+  # CI-PREMORTEM.md §1 Phase 2.
+  #
+  # If OSXCROSS_SDK_URL is unset, jobs fail loudly. The workflow does
+  # NOT silently skip darwin builds — that would mask a missing
+  # configuration. To intentionally skip, set the gate var to false.
+  # -------------------------------------------------------------------------
+  build-darwin-amd64-osxcross:
+    needs: resolve-tag
+    runs-on: lux-build-linux-amd64
+    timeout-minutes: 120
+    if: ${{ vars.LUX_BUILD_DARWIN_AMD64_OSXCROSS != 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache osxcross + Apple SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.osxcross
+          key: osxcross-${{ hashFiles('.github/scripts/install-osxcross.sh') }}-${{ vars.OSXCROSS_SDK_VERSION || '13.3' }}
+          restore-keys: |
+            osxcross-
+
+      - name: Cache Hunter packages (darwin-amd64-osxcross)
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hunter
+          key: hunter-darwin-amd64-osxcross-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-darwin-amd64-osxcross-
+
+      - name: Cross-build cevm darwin/amd64 via osxcross
+        env:
+          OSXCROSS_SDK_URL: ${{ secrets.OSXCROSS_SDK_URL }}
+          OSXCROSS_SDK_VERSION: ${{ vars.OSXCROSS_SDK_VERSION || '13.3' }}
+          OSXCROSS_TARGET_OS: ${{ vars.OSXCROSS_TARGET_OS || 'darwin22' }}
+        run: |
+          if [ -z "${OSXCROSS_SDK_URL:-}" ]; then
+            echo "FATAL: secrets.OSXCROSS_SDK_URL not set." >&2
+            echo "       See CI-PREMORTEM.md §1 Phase 2." >&2
+            exit 2
+          fi
+          mkdir -p "${{ github.workspace }}/.osxcross" "${{ github.workspace }}/.hunter"
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.osxcross":/root/osxcross \
+            -v "${{ github.workspace }}/.hunter":/root/.hunter \
+            -e OSXCROSS_SDK_URL \
+            -e OSXCROSS_SDK_VERSION \
+            -e OSXCROSS_TARGET_OS \
+            -e OSXCROSS_PREFIX=/root/osxcross \
+            -e HUNTER_ROOT=/root/.hunter \
+            debian:bookworm \
+            bash -c '
+              set -eux
+              cd /src
+              # Provision toolchain (no-op if cached osxcross dir is warm)
+              if [ ! -x /root/osxcross/target/bin/x86_64-apple-${OSXCROSS_TARGET_OS}-clang ]; then
+                bash .github/scripts/install-osxcross.sh
+              fi
+              # shellcheck disable=SC1091
+              . /root/osxcross/osxcrossenv
+              export OSXCROSS_TARGET="x86_64-apple-${OSXCROSS_TARGET_OS}"
+              cmake -B build-darwin-amd64 -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/src/cmake/toolchains/darwin-amd64-osxcross.cmake \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCEVM_TESTING=OFF \
+                -DBUILD_SHARED_LIBS=OFF
+              cmake --build build-darwin-amd64 --target cevm -j$(nproc)
+              file build-darwin-amd64/bin/cevm | tee /tmp/file.txt
+              grep -q "Mach-O.*x86_64" /tmp/file.txt
+            '
+
+      - name: Ad-hoc codesign via rcodesign
+        run: |
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.osxcross":/root/osxcross \
+            debian:bookworm \
+            bash -c '
+              set -eux
+              /root/osxcross/target/bin/rcodesign sign \
+                --code-signature-flags runtime \
+                /src/build-darwin-amd64/bin/cevm
+              /root/osxcross/target/bin/rcodesign print-signature-info \
+                /src/build-darwin-amd64/bin/cevm | head -40
+            '
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-darwin-amd64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build-darwin-amd64/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE AUTHORS CHANGELOG.md "dist/${NAME}/" 2>/dev/null || true
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+          Statically links: evmone, evmc, intx, ethash, libsecp256k1 (Apache-2.0).
+          Built with osxcross from Linux; ad-hoc-signed via rcodesign.
+          First-run requires \`xattr -d com.apple.quarantine cevm\` to
+          bypass Gatekeeper, OR re-sign locally with a Developer ID cert.
+          EOF
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - cevm 2>/dev/null || true
+            xattr -d com.apple.quarantine cevm 2>/dev/null || true
+          fi
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          sha256sum "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          cp build-darwin-amd64/bin/cevm "${NAME}.bin"
+          sha256sum "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+          ls -la *.tar.gz *.sha256 *.bin*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-darwin-amd64
+          path: |
+            cevm-plugin-*-darwin-amd64.tar.gz
+            cevm-plugin-*-darwin-amd64.sha256
+            cevm-plugin-*-darwin-amd64.bin
+            cevm-plugin-*-darwin-amd64.bin.sha256
+
+  build-darwin-arm64-osxcross:
+    needs: resolve-tag
+    runs-on: lux-build-linux-amd64
+    timeout-minutes: 120
+    if: ${{ vars.LUX_BUILD_DARWIN_ARM64_OSXCROSS != 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache osxcross + Apple SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.osxcross
+          key: osxcross-${{ hashFiles('.github/scripts/install-osxcross.sh') }}-${{ vars.OSXCROSS_SDK_VERSION || '13.3' }}
+          restore-keys: |
+            osxcross-
+
+      - name: Cache Hunter packages (darwin-arm64-osxcross)
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hunter
+          key: hunter-darwin-arm64-osxcross-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-darwin-arm64-osxcross-
+
+      - name: Cross-build cevm darwin/arm64 via osxcross
+        env:
+          OSXCROSS_SDK_URL: ${{ secrets.OSXCROSS_SDK_URL }}
+          OSXCROSS_SDK_VERSION: ${{ vars.OSXCROSS_SDK_VERSION || '13.3' }}
+          OSXCROSS_TARGET_OS: ${{ vars.OSXCROSS_TARGET_OS || 'darwin22' }}
+        run: |
+          if [ -z "${OSXCROSS_SDK_URL:-}" ]; then
+            echo "FATAL: secrets.OSXCROSS_SDK_URL not set." >&2
+            echo "       See CI-PREMORTEM.md §1 Phase 2." >&2
+            exit 2
+          fi
+          mkdir -p "${{ github.workspace }}/.osxcross" "${{ github.workspace }}/.hunter"
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.osxcross":/root/osxcross \
+            -v "${{ github.workspace }}/.hunter":/root/.hunter \
+            -e OSXCROSS_SDK_URL \
+            -e OSXCROSS_SDK_VERSION \
+            -e OSXCROSS_TARGET_OS \
+            -e OSXCROSS_PREFIX=/root/osxcross \
+            -e HUNTER_ROOT=/root/.hunter \
+            debian:bookworm \
+            bash -c '
+              set -eux
+              cd /src
+              if [ ! -x /root/osxcross/target/bin/arm64-apple-${OSXCROSS_TARGET_OS}-clang ]; then
+                bash .github/scripts/install-osxcross.sh
+              fi
+              # shellcheck disable=SC1091
+              . /root/osxcross/osxcrossenv
+              export OSXCROSS_TARGET="arm64-apple-${OSXCROSS_TARGET_OS}"
+              cmake -B build-darwin-arm64 -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/src/cmake/toolchains/darwin-arm64-osxcross.cmake \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCEVM_TESTING=OFF \
+                -DBUILD_SHARED_LIBS=OFF
+              cmake --build build-darwin-arm64 --target cevm -j$(nproc)
+              file build-darwin-arm64/bin/cevm | tee /tmp/file.txt
+              grep -q "Mach-O.*arm64" /tmp/file.txt
+            '
+
+      - name: Ad-hoc codesign via rcodesign
+        run: |
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "${{ github.workspace }}/.osxcross":/root/osxcross \
+            debian:bookworm \
+            bash -c '
+              set -eux
+              /root/osxcross/target/bin/rcodesign sign \
+                --code-signature-flags runtime \
+                /src/build-darwin-arm64/bin/cevm
+              /root/osxcross/target/bin/rcodesign print-signature-info \
+                /src/build-darwin-arm64/bin/cevm | head -40
+            '
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-darwin-arm64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build-darwin-arm64/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE AUTHORS CHANGELOG.md "dist/${NAME}/" 2>/dev/null || true
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+          Statically links: evmone, evmc, intx, ethash, libsecp256k1 (Apache-2.0).
+          Built with osxcross from Linux; ad-hoc-signed via rcodesign.
+          First-run requires \`xattr -d com.apple.quarantine cevm\` to
+          bypass Gatekeeper, OR re-sign locally with a Developer ID cert.
+          EOF
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - cevm 2>/dev/null || true
+            xattr -d com.apple.quarantine cevm 2>/dev/null || true
+          fi
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          sha256sum "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          cp build-darwin-arm64/bin/cevm "${NAME}.bin"
+          sha256sum "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+          ls -la *.tar.gz *.sha256 *.bin*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-darwin-arm64
+          path: |
+            cevm-plugin-*-darwin-arm64.tar.gz
+            cevm-plugin-*-darwin-arm64.sha256
+            cevm-plugin-*-darwin-arm64.bin
+            cevm-plugin-*-darwin-arm64.bin.sha256
+
+  # -------------------------------------------------------------------------
+  # darwin native (Phase 3) — kept gated and OFF by default. Activates
+  # when a self-hosted Mac builder is registered AND the corresponding
+  # vars.LUX_BUILD_DARWIN_*_NATIVE = 'true' is set. Until then the
+  # Phase 2 osxcross jobs above produce darwin artifacts.
+  # -------------------------------------------------------------------------
+  build-darwin-amd64:
+    needs: resolve-tag
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 60
+    if: ${{ vars.LUX_BUILD_DARWIN_AMD64_NATIVE == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache Hunter packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.hunter/_Base/Cache
+          key: hunter-darwin-amd64-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-darwin-amd64-
+
+      - name: Build
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCEVM_TESTING=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --target cevm -j$(sysctl -n hw.logicalcpu)
+          file build/bin/cevm
+
+      - name: Codesign (ad-hoc)
+        run: |
+          codesign --force --sign - build/bin/cevm
+          codesign -dv build/bin/cevm
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-darwin-amd64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE AUTHORS CHANGELOG.md "dist/${NAME}/" 2>/dev/null || true
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+          Statically links: evmone, evmc, intx, ethash, libsecp256k1 (Apache-2.0).
+          Codesigned ad-hoc. First-run requires right-click → Open in
+          Finder OR \`xattr -d com.apple.quarantine\` to bypass Gatekeeper.
+          EOF
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          codesign --force --sign - cevm 2>/dev/null || true
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          shasum -a 256 "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          cp build/bin/cevm "${NAME}.bin"
+          shasum -a 256 "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-darwin-amd64
+          path: |
+            cevm-plugin-*-darwin-amd64.tar.gz
+            cevm-plugin-*-darwin-amd64.sha256
+            cevm-plugin-*-darwin-amd64.bin
+            cevm-plugin-*-darwin-amd64.bin.sha256
+
+  build-darwin-arm64:
+    needs: resolve-tag
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 60
+    if: ${{ vars.LUX_BUILD_DARWIN_ARM64_NATIVE == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cache Hunter packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.hunter/_Base/Cache
+          key: hunter-darwin-arm64-${{ hashFiles('cmake/Hunter/config.cmake', 'cmake/Hunter/init.cmake') }}
+          restore-keys: |
+            hunter-darwin-arm64-
+
+      - name: Build
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCEVM_TESTING=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --target cevm -j$(sysctl -n hw.logicalcpu)
+          file build/bin/cevm
+
+      - name: Codesign (ad-hoc)
+        run: |
+          codesign --force --sign - build/bin/cevm
+          codesign -dv build/bin/cevm
+
+      - name: Package
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          NAME="cevm-plugin-${TAG}-darwin-arm64"
+          mkdir -p "dist/${NAME}/scripts"
+          cp build/bin/cevm "dist/${NAME}/cevm"
+          cp -f LICENSE AUTHORS CHANGELOG.md "dist/${NAME}/" 2>/dev/null || true
+          cat > "dist/${NAME}/NOTICE" <<EOF
+          cevm — C++ Ethereum Virtual Machine, Lux VM plugin
+          Apache License 2.0
+          Statically links: evmone, evmc, intx, ethash, libsecp256k1 (Apache-2.0).
+          Codesigned ad-hoc.
+          EOF
+          cat > "dist/${NAME}/scripts/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          chmod 0755 cevm
+          codesign --force --sign - cevm 2>/dev/null || true
+          EOF
+          chmod 0755 "dist/${NAME}/scripts/install.sh"
+          tar -czf "${NAME}.tar.gz" -C dist "${NAME}"
+          shasum -a 256 "${NAME}.tar.gz" | awk '{print $1}' > "${NAME}.sha256"
+          cp build/bin/cevm "${NAME}.bin"
+          shasum -a 256 "${NAME}.bin" | awk '{print $1}' > "${NAME}.bin.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cevm-plugin-darwin-arm64
+          path: |
+            cevm-plugin-*-darwin-arm64.tar.gz
+            cevm-plugin-*-darwin-arm64.sha256
+            cevm-plugin-*-darwin-arm64.bin
+            cevm-plugin-*-darwin-arm64.bin.sha256
+
+  # -------------------------------------------------------------------------
+  # Aggregate any artifacts produced (linux always; darwin if Mac runners
+  # online; arm64 either native or cross). Build SHA256SUMS, draft release.
+  # -------------------------------------------------------------------------
+  release:
+    needs:
+      - resolve-tag
+      - build-linux-amd64
+      - build-linux-arm64-native
+      - build-linux-arm64-cross
+      - build-darwin-amd64-osxcross
+      - build-darwin-arm64-osxcross
+      - build-darwin-amd64
+      - build-darwin-arm64
+    if: ${{ always() && needs.resolve-tag.outputs.release == 'true' && needs.build-linux-amd64.result == 'success' }}
+    runs-on: lux-build-linux-amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Stage release tree
+        run: |
+          mkdir -p release
+          find artifacts -name "cevm-plugin-*.tar.gz" -exec cp {} release/ \;
+          find artifacts -name "cevm-plugin-*.bin" -exec cp {} release/ \;
+          find artifacts -name "cevm-plugin-*.sha256" -exec cp {} release/ \;
+          find artifacts -name "cevm-plugin-*.bin.sha256" -exec cp {} release/ \;
+          cd release
+          # Build canonical SHA256SUMS over BOTH tarballs and bare binaries
+          sha256sum *.tar.gz *.bin 2>/dev/null > SHA256SUMS || true
+          echo "Release manifest:"
+          ls -la
+          cat SHA256SUMS
+
+      - name: Generate release notes
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          cat > RELEASE_NOTES.md <<EOF
+          # ${TAG}
+
+          C++ Ethereum Virtual Machine plugin for Lux Network. Drop-in
+          binary for the canonical Lux VM ID
+          \`mgj786NP7uDwBCcq6YwThhaN8FLyybkCa4zBWTQbNgmK6k9A6\` (CB58 of
+          \`{'e','v','m'}\`, \`luxfi/constants.EVMID\`).
+
+          Apache 2.0. evmone fork v0.19.0 base. See \`CHANGELOG.md\`.
+
+          ## Installation via lpm
+
+          \`\`\`
+          # Direct (no registry — works against any URL):
+          OS=\$(uname -s | tr A-Z a-z)
+          ARCH=\$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          lpm install-url \\
+            https://github.com/luxfi/luxcpp/releases/download/${TAG}/cevm-plugin-${TAG}-\${OS}-\${ARCH}.tar.gz \\
+            --vmid mgj786NP7uDwBCcq6YwThhaN8FLyybkCa4zBWTQbNgmK6k9A6
+          \`\`\`
+
+          ## Manual installation
+
+          \`\`\`
+          OS=\$(uname -s | tr A-Z a-z)
+          ARCH=\$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          NAME=cevm-plugin-${TAG}-\${OS}-\${ARCH}
+          curl -fsSLO https://github.com/luxfi/luxcpp/releases/download/${TAG}/\${NAME}.tar.gz
+          tar -xzf \${NAME}.tar.gz
+          mkdir -p ~/.lux/plugins
+          install -m 0755 \${NAME}/cevm \\
+            ~/.lux/plugins/mgj786NP7uDwBCcq6YwThhaN8FLyybkCa4zBWTQbNgmK6k9A6
+          # darwin only:
+          # codesign --force --sign - ~/.lux/plugins/mgj786NP7uDwBCcq6YwThhaN8FLyybkCa4zBWTQbNgmK6k9A6
+          \`\`\`
+
+          ## Platforms
+
+          See SHA256SUMS for the artifacts produced for this build.
+          EOF
+
+      - name: Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          name: ${{ needs.resolve-tag.outputs.tag }}
+          files: |
+            release/*.tar.gz
+            release/*.bin
+            release/*.sha256
+            release/SHA256SUMS
+          body_path: RELEASE_NOTES.md
+          draft: true
+          prerelease: ${{ contains(needs.resolve-tag.outputs.tag, 'rc') || contains(needs.resolve-tag.outputs.tag, 'alpha') || contains(needs.resolve-tag.outputs.tag, 'beta') || contains(needs.resolve-tag.outputs.tag, 'staging') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # -------------------------------------------------------------------------
+  # Optional: also publish a multi-arch OCI image to GHCR.
+  # ghcr.io/luxfi/cevm-plugin:<tag> + :<tag>-<arch> single-arch tags.
+  # The amd64 push is unconditional; arm64 layer added only when an arm64
+  # build artifact exists. Manifest list created last.
+  # -------------------------------------------------------------------------
+  publish-ghcr:
+    needs:
+      - resolve-tag
+      - build-linux-amd64
+      - build-linux-arm64-native
+      - build-linux-arm64-cross
+    if: ${{ always() && needs.resolve-tag.outputs.release == 'true' && needs.build-linux-amd64.result == 'success' }}
+    runs-on: lux-build-linux-amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Login to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Stage cevm binaries from artifacts
+        run: |
+          set -eux
+          mkdir -p oci/amd64 oci/arm64
+          for arch in amd64 arm64; do
+            tb=$(find artifacts -name "cevm-plugin-*-linux-${arch}.tar.gz" | head -1)
+            if [ -n "${tb}" ]; then
+              tar -xzf "${tb}" -C "oci/${arch}" --strip-components=1
+              ls -la "oci/${arch}/"
+            fi
+          done
+
+      - name: Build + push amd64 image
+        if: ${{ hashFiles('oci/amd64/cevm') != '' }}
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          IMG="ghcr.io/luxfi/cevm-plugin"
+          cat > oci/amd64/Dockerfile <<'EOF'
+          FROM gcr.io/distroless/cc-debian12:nonroot
+          COPY cevm /usr/local/bin/cevm
+          ENTRYPOINT ["/usr/local/bin/cevm"]
+          EOF
+          docker buildx create --use --name cevm-builder || true
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            -t "${IMG}:${TAG}-linux-amd64" \
+            oci/amd64/
+
+      - name: Build + push arm64 image
+        if: ${{ hashFiles('oci/arm64/cevm') != '' }}
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          IMG="ghcr.io/luxfi/cevm-plugin"
+          cat > oci/arm64/Dockerfile <<'EOF'
+          FROM gcr.io/distroless/cc-debian12:nonroot
+          COPY cevm /usr/local/bin/cevm
+          ENTRYPOINT ["/usr/local/bin/cevm"]
+          EOF
+          docker buildx create --use --name cevm-builder || true
+          docker buildx build \
+            --platform linux/arm64 \
+            --push \
+            -t "${IMG}:${TAG}-linux-arm64" \
+            oci/arm64/
+
+      - name: Create + push multi-arch manifest
+        if: ${{ hashFiles('oci/amd64/cevm') != '' && hashFiles('oci/arm64/cevm') != '' }}
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          IMG="ghcr.io/luxfi/cevm-plugin"
+          docker buildx imagetools create \
+            -t "${IMG}:${TAG}" \
+            "${IMG}:${TAG}-linux-amd64" \
+            "${IMG}:${TAG}-linux-arm64"
+          docker buildx imagetools inspect "${IMG}:${TAG}"

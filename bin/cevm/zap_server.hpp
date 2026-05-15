@@ -1,19 +1,17 @@
 // Copyright (C) 2026, Lux Partners Limited. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-/// @file zap_server.hpp
-/// ZAP protocol server: TCP framing and message dispatch for Lux VM plugin.
-///
-/// Wire format (matches luxfi/api/zap and hanzo-zap crate):
-/// - Header: 4-byte BE payload length + 1-byte message type
-/// - Fields: big-endian integers, 4-byte-length-prefixed byte slices
-/// - Response flag: high bit (0x80) set on reply message type byte
-
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -23,16 +21,13 @@
 namespace cevm
 {
 
-// ---------------------------------------------------------------------------
-// ZAP message types — must match luxfi/api/zap constants exactly
-// ---------------------------------------------------------------------------
-
 enum class MsgType : uint8_t
 {
     Initialize = 1,
     SetState = 2,
     Shutdown = 3,
     CreateHandlers = 4,
+    NewHTTPHandler = 5,
     WaitForEvent = 6,
     Connected = 7,
     Disconnected = 8,
@@ -42,18 +37,29 @@ enum class MsgType : uint8_t
     SetPreference = 12,
     Health = 13,
     Version = 14,
+    Request = 15,
+    RequestFailed = 16,
+    Response = 17,
+    Gossip = 18,
+    Gather = 19,
+    GetAncestors = 20,
+    BatchedParseBlock = 21,
+    GetBlockIDAtHeight = 22,
+    StateSyncEnabled = 23,
+    GetOngoingSyncStateSummary = 24,
+    GetLastStateSummary = 25,
+    ParseStateSummary = 26,
+    GetStateSummary = 27,
     BlockVerify = 28,
     BlockAccept = 29,
     BlockReject = 30,
+    StateSummaryAccept = 31,
 };
 
 constexpr uint8_t MSG_RESPONSE_FLAG = 0x80;
-constexpr uint32_t MAX_MESSAGE_SIZE = 16 * 1024 * 1024;
-constexpr size_t HEADER_SIZE = 5;  // 4-byte length + 1-byte type
-
-// ---------------------------------------------------------------------------
-// Wire helpers: big-endian reader/writer over byte buffers
-// ---------------------------------------------------------------------------
+constexpr uint8_t MSG_ERROR_FLAG = 0x40;
+constexpr uint32_t MAX_MESSAGE_SIZE = 16u * 1024u * 1024u;
+constexpr size_t HEADER_SIZE = 5;
 
 class Reader
 {
@@ -61,6 +67,7 @@ public:
     Reader(const uint8_t* data, size_t len) : data_{data}, len_{len} {}
 
     size_t remaining() const { return len_ - pos_; }
+    size_t pos() const { return pos_; }
 
     bool read_u8(uint8_t& v)
     {
@@ -106,7 +113,6 @@ public:
         return true;
     }
 
-    /// Read length-prefixed bytes (4-byte BE length + data).
     bool read_bytes(std::vector<uint8_t>& out)
     {
         uint32_t len;
@@ -137,7 +143,6 @@ public:
     Writer() { buf_.reserve(4096); }
 
     void write_u8(uint8_t v) { buf_.push_back(v); }
-
     void write_bool(bool v) { write_u8(v ? 1 : 0); }
 
     void write_u32(uint32_t v)
@@ -156,11 +161,11 @@ public:
 
     void write_i64(int64_t v) { write_u64(static_cast<uint64_t>(v)); }
 
-    /// Write length-prefixed bytes.
     void write_bytes(const uint8_t* data, size_t len)
     {
         write_u32(static_cast<uint32_t>(len));
-        buf_.insert(buf_.end(), data, data + len);
+        if (len > 0 && data != nullptr)
+            buf_.insert(buf_.end(), data, data + len);
     }
 
     void write_bytes(const std::vector<uint8_t>& data)
@@ -181,41 +186,40 @@ private:
     std::vector<uint8_t> buf_;
 };
 
-// ---------------------------------------------------------------------------
-// POSIX socket I/O helpers
-// ---------------------------------------------------------------------------
-
-/// Read exactly n bytes from fd. Returns false on error/EOF.
 inline bool read_exact(int fd, uint8_t* buf, size_t n)
 {
     size_t total = 0;
     while (total < n)
     {
         auto r = ::read(fd, buf + total, n - total);
-        if (r <= 0) return false;
+        if (r < 0)
+        {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
         total += static_cast<size_t>(r);
     }
     return true;
 }
 
-/// Write exactly n bytes to fd. Returns false on error.
 inline bool write_exact(int fd, const uint8_t* buf, size_t n)
 {
     size_t total = 0;
     while (total < n)
     {
         auto w = ::write(fd, buf + total, n - total);
-        if (w <= 0) return false;
+        if (w < 0)
+        {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
         total += static_cast<size_t>(w);
     }
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// ZAP frame I/O
-// ---------------------------------------------------------------------------
-
-/// Read one ZAP frame. Returns false on disconnect.
 inline bool read_frame(int fd, uint8_t& msg_type, std::vector<uint8_t>& payload)
 {
     uint8_t header[HEADER_SIZE];
@@ -238,9 +242,10 @@ inline bool read_frame(int fd, uint8_t& msg_type, std::vector<uint8_t>& payload)
     return true;
 }
 
-/// Write one ZAP frame.
-inline bool write_frame(int fd, uint8_t msg_type, const uint8_t* payload, size_t len)
+inline bool write_frame_locked(int fd, std::mutex& wmu, uint8_t msg_type,
+                                const uint8_t* payload, size_t len)
 {
+    std::lock_guard<std::mutex> lock(wmu);
     uint8_t header[HEADER_SIZE];
     auto plen = static_cast<uint32_t>(len);
     header[0] = static_cast<uint8_t>(plen >> 24);
@@ -256,166 +261,194 @@ inline bool write_frame(int fd, uint8_t msg_type, const uint8_t* payload, size_t
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// VmBackend interface — implemented by evm_backend.hpp
-// ---------------------------------------------------------------------------
-
-/// Abstract interface for the VM backend.
-/// ZapServer dispatches decoded messages to these methods.
 class VmBackend
 {
 public:
     virtual ~VmBackend() = default;
 
-    /// Initialize with genesis etc. Writes response payload into w.
-    virtual bool initialize(Reader& r, Writer& w) = 0;
-    virtual bool set_state(Reader& r) = 0;
-    virtual bool shutdown() = 0;
-    virtual bool build_block(Writer& w) = 0;
-    virtual bool parse_block(Reader& r, Writer& w) = 0;
-    virtual bool get_block(Reader& r, Writer& w) = 0;
-    virtual bool block_verify(Reader& r) = 0;
-    virtual bool block_accept(Reader& r) = 0;
-    virtual bool block_reject(Reader& r) = 0;
-    virtual bool set_preference(Reader& r) = 0;
+    virtual bool initialize(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool set_state(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool shutdown(std::string& err) = 0;
+    virtual bool build_block(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool parse_block(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool get_block(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool block_verify(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool block_accept(Reader& r, std::string& err) = 0;
+    virtual bool block_reject(Reader& r, std::string& err) = 0;
+    virtual bool set_preference(Reader& r, std::string& err) = 0;
     virtual bool health(Writer& w) = 0;
     virtual bool version(Writer& w) = 0;
-    virtual bool create_handlers(Writer& w) = 0;
+    virtual bool create_handlers(Writer& w, std::string& err) = 0;
     virtual bool wait_for_event(Writer& w) = 0;
+    virtual bool get_ancestors(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool batched_parse_block(Reader& r, Writer& w, std::string& err) = 0;
+    virtual bool get_block_id_at_height(Reader& r, Writer& w, std::string& err) = 0;
 };
-
-// ---------------------------------------------------------------------------
-// ZapServer — the serve loop
-// ---------------------------------------------------------------------------
 
 class ZapServer
 {
 public:
-    /// Serve VM requests on fd until shutdown or disconnect.
     static void serve(int fd, VmBackend& backend)
     {
-        bool running = true;
-        while (running)
+        std::mutex wmu;
+        std::atomic<bool> shutting_down{false};
+        std::atomic<int> in_flight{0};
+
+        for (;;)
         {
             uint8_t msg_type_byte;
             std::vector<uint8_t> payload;
             if (!read_frame(fd, msg_type_byte, payload))
+            {
+                shutting_down.store(true);
                 break;
+            }
 
-            // Strip response flag for dispatch.
+            if (payload.size() < 4)
+            {
+                continue;
+            }
+
+            uint32_t req_id = static_cast<uint32_t>(payload[0]) << 24 |
+                              static_cast<uint32_t>(payload[1]) << 16 |
+                              static_cast<uint32_t>(payload[2]) << 8 |
+                              static_cast<uint32_t>(payload[3]);
+
+            std::vector<uint8_t> body(payload.begin() + 4, payload.end());
             uint8_t raw_type = msg_type_byte & ~MSG_RESPONSE_FLAG;
-            Writer resp;
-            bool ok = false;
 
-            switch (raw_type)
+            in_flight.fetch_add(1);
+            std::thread([fd, &wmu, &backend, &shutting_down, &in_flight,
+                         req_id, raw_type, body = std::move(body)]() mutable
             {
-            case static_cast<uint8_t>(MsgType::Initialize):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.initialize(r, resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::SetState):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.set_state(r);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::Shutdown):
-            {
-                ok = backend.shutdown();
-                running = false;
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::BuildBlock):
-            {
-                ok = backend.build_block(resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::ParseBlock):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.parse_block(r, resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::GetBlock):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.get_block(r, resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::SetPreference):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.set_preference(r);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::Health):
-            {
-                ok = backend.health(resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::Version):
-            {
-                ok = backend.version(resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::CreateHandlers):
-            {
-                ok = backend.create_handlers(resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::WaitForEvent):
-            {
-                ok = backend.wait_for_event(resp);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::BlockVerify):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.block_verify(r);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::BlockAccept):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.block_accept(r);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::BlockReject):
-            {
-                Reader r(payload.data(), payload.size());
-                ok = backend.block_reject(r);
-                break;
-            }
-            case static_cast<uint8_t>(MsgType::Connected):
-            case static_cast<uint8_t>(MsgType::Disconnected):
-            {
-                // No-op: acknowledge peer connect/disconnect.
-                ok = true;
-                break;
-            }
-            default:
-            {
-                // Unknown message: send empty response.
-                ok = true;
-                break;
-            }
-            }
+                Writer resp;
+                resp.write_u32(req_id);
 
-            // Send response with response flag set.
-            uint8_t resp_type = raw_type | MSG_RESPONSE_FLAG;
-            if (!ok)
-            {
-                // On error, send empty response (error indicated by empty payload).
-                if (!write_frame(fd, resp_type, nullptr, 0))
+                bool ok = false;
+                bool is_shutdown = false;
+                std::string err_str;
+                Reader r(body.data(), body.size());
+
+                switch (raw_type)
+                {
+                case static_cast<uint8_t>(MsgType::Initialize):
+                    ok = backend.initialize(r, resp, err_str);
                     break;
-            }
-            else
-            {
-                if (!write_frame(fd, resp_type, resp.data(), resp.size()))
+                case static_cast<uint8_t>(MsgType::SetState):
+                    ok = backend.set_state(r, resp, err_str);
                     break;
+                case static_cast<uint8_t>(MsgType::Shutdown):
+                    ok = backend.shutdown(err_str);
+                    is_shutdown = true;
+                    break;
+                case static_cast<uint8_t>(MsgType::BuildBlock):
+                    ok = backend.build_block(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::ParseBlock):
+                    ok = backend.parse_block(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::GetBlock):
+                    ok = backend.get_block(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::SetPreference):
+                    ok = backend.set_preference(r, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::Health):
+                    ok = backend.health(resp);
+                    break;
+                case static_cast<uint8_t>(MsgType::Version):
+                    ok = backend.version(resp);
+                    break;
+                case static_cast<uint8_t>(MsgType::CreateHandlers):
+                    ok = backend.create_handlers(resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::NewHTTPHandler):
+                    resp.write_string("");
+                    ok = true;
+                    break;
+                case static_cast<uint8_t>(MsgType::WaitForEvent):
+                    ok = backend.wait_for_event(resp);
+                    break;
+                case static_cast<uint8_t>(MsgType::BlockVerify):
+                    ok = backend.block_verify(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::BlockAccept):
+                    ok = backend.block_accept(r, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::BlockReject):
+                    ok = backend.block_reject(r, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::Connected):
+                case static_cast<uint8_t>(MsgType::Disconnected):
+                    ok = true;
+                    break;
+                case static_cast<uint8_t>(MsgType::GetAncestors):
+                    ok = backend.get_ancestors(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::BatchedParseBlock):
+                    ok = backend.batched_parse_block(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::GetBlockIDAtHeight):
+                    ok = backend.get_block_id_at_height(r, resp, err_str);
+                    break;
+                case static_cast<uint8_t>(MsgType::StateSyncEnabled):
+                    resp.write_bool(false);
+                    resp.write_u8(0);
+                    ok = true;
+                    break;
+                case static_cast<uint8_t>(MsgType::GetOngoingSyncStateSummary):
+                case static_cast<uint8_t>(MsgType::GetLastStateSummary):
+                case static_cast<uint8_t>(MsgType::ParseStateSummary):
+                case static_cast<uint8_t>(MsgType::GetStateSummary):
+                case static_cast<uint8_t>(MsgType::StateSummaryAccept):
+                    err_str = "state sync not implemented";
+                    ok = false;
+                    break;
+                case static_cast<uint8_t>(MsgType::Request):
+                case static_cast<uint8_t>(MsgType::RequestFailed):
+                case static_cast<uint8_t>(MsgType::Response):
+                case static_cast<uint8_t>(MsgType::Gossip):
+                case static_cast<uint8_t>(MsgType::Gather):
+                    ok = true;
+                    break;
+                default:
+                    ok = true;
+                    break;
+                }
+
+                uint8_t resp_type;
+                if (ok)
+                {
+                    resp_type = raw_type | MSG_RESPONSE_FLAG;
+                    write_frame_locked(fd, wmu, resp_type, resp.data(), resp.size());
+                }
+                else
+                {
+                    resp_type = raw_type | MSG_RESPONSE_FLAG | MSG_ERROR_FLAG;
+                    Writer err_resp;
+                    err_resp.write_u32(req_id);
+                    err_resp.write_bytes(reinterpret_cast<const uint8_t*>(err_str.data()),
+                                          err_str.size());
+                    write_frame_locked(fd, wmu, resp_type, err_resp.data(), err_resp.size());
+                }
+
+                in_flight.fetch_sub(1);
+                if (is_shutdown)
+                {
+                    shutting_down.store(true);
+                }
+            }).detach();
+
+            if (shutting_down.load())
+            {
+                break;
             }
+        }
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (in_flight.load() > 0 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
 };
