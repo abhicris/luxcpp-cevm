@@ -1086,3 +1086,137 @@ All writes per block go into one BatchPut. `block_accept`:
 - macOS codesign every rebuild.
 - Plugin path: `~/.lux/plugins/mgj786NP7uDwBCcq6YwThhaN8FLyybkCa4zBWTQbNgmK6k9A6`.
 - D first, then C.2, sequentially in the same agent run.
+
+---
+
+# Phase E — ZAP-native database (no gRPC, anywhere, ever)
+
+Sequel to the v0.48.0 split that introduced `gdatabase.hpp` as a name and
+file-backed default. Three things change, simultaneously:
+
+1. **Naming.** The "g" in `GDatabase` implied gRPC and was an anchor to
+   the wrong wire. Rename to `ZapDB` everywhere; the local fallback
+   becomes `LocalZapDB`; the production backend becomes `RemoteZapDB`.
+   File `bin/cevm/gdatabase.hpp` → `bin/cevm/zapdb.hpp`.
+2. **Wiring.** The Go-side ZAP factory currently leaves
+   `dbServerAddr=""` in InitializeRequest. The gRPC factory spawns a
+   second listener (gRPC dbserver) and passes that addr. The ZAP factory
+   must do the same — but with a ZAP listener serving a new
+   `db_server_zap.go`. The cevm `Initialize` already reads
+   `db_server_addr` off the wire and ignores it. With this run it dials
+   the addr instead.
+3. **Production backend.** A C++ `RemoteZapDB` that dials luxd's ZAP db
+   listener via a new `cevm::ZapClient` outbound transport (extracted
+   from the framing primitives in `zap_server.hpp`). All Has/Get/Put/
+   Delete/WriteBatch/Iterator calls flow over the existing ZAP framing.
+
+## Architecture (target)
+
+```
+luxd Go                                cevm C++
+─────────────────                      ──────────────────────
+factory_zap.go                         main.cpp (ZAP handshake)
+   │                                       │
+   ├─ vm listener  ──────ZAP─lifecycle──── ZapServer (zap_server.hpp)
+   │   spawned by                          dispatches → EvmBackend
+   │   subprocess.Bootstrap                          │
+   │                                                 ▼
+   │                                          uses ZapDB interface
+   │                                                 │
+   └─ db listener ───────ZAP─database──── RemoteZapDB (zapdb_client.hpp)
+       spawned by                                    │
+       NewZAPClient,                                 │
+       serves db_server_zap.go                       │
+       wrapping init.DB                              │
+       (zapdb / luxfi/database)                      │
+                                                     ▼
+                                       (or LocalZapDB when addr empty
+                                        — test path only, file-backed)
+```
+
+Two ZAP listeners on the luxd side, one per concern. Each has its own
+serial framing+demux, so a long-running BuildBlock on the lifecycle
+listener does NOT head-of-line block a hot Get on the db listener.
+
+## Wire format (ZAP db channel)
+
+Identical framing to the existing ZAP transport — `[4-byte BE
+length][1-byte msg_type][4-byte BE reqID][payload]`. Message types are
+local to the db channel (no overlap with the lifecycle channel since
+they're separate listeners). Response frames OR `MsgResponseFlag=0x80`
+on the type byte; error responses additionally OR `MsgErrorFlag=0x40`
+and carry the error string as `[u32 len][bytes]` after the reqID.
+
+| MsgType | Name | Request | Response |
+|---:|---|---|---|
+| 1 | DBHas | bytes key | u8 has, u8 err |
+| 2 | DBGet | bytes key | bytes value, u8 err |
+| 3 | DBPut | bytes key, bytes value | u8 err |
+| 4 | DBDelete | bytes key | u8 err |
+| 5 | DBWriteBatch | u32 nputs, [bytes k, bytes v]·, u32 ndel, [bytes k]· | u8 err |
+| 6 | DBCompact | bytes start, bytes limit | u8 err |
+| 7 | DBClose | empty | u8 err |
+| 8 | DBHealthCheck | empty | bytes json |
+| 9 | DBIteratorNew | bytes start, bytes prefix | u64 id |
+| 10 | DBIteratorNext | u64 id | u32 n, [bytes k, bytes v]· |
+| 11 | DBIteratorError | u64 id | u8 err |
+| 12 | DBIteratorRelease | u64 id | u8 err |
+
+Error byte values (matches `proto/zap/rpcdb`):
+0 = unspecified/success, 1 = closed (→ database.ErrClosed),
+2 = not found (→ database.ErrNotFound).
+
+## Risks (preempted)
+
+1. **Two listeners, one process tracker.** The new db listener and the
+   existing vm listener both run inside luxd's process; only the cevm
+   subprocess is tracked. The db listener is closed when the VM
+   shuts down (no leak), via `serverCloser` (Go) which the current
+   gRPC pattern already maintains; we add the equivalent close path
+   for ZAP.
+2. **Concurrent batches under accept.** `RemoteZapDB::write_batch`
+   serializes the wire write through the same framing mutex as
+   `ZapClient::Call`; the server's ZAP `handleConn` dispatches each
+   request in its own goroutine, but `WriteBatch` on the underlying
+   `database.Database` is naturally a one-shot (`batch.Write()`); no
+   contention.
+3. **Iterator lifecycle leak.** Iterators are server-side state keyed by
+   u64 id. Close-without-Release leaks one entry. The cevm side calls
+   `IteratorRelease` from `~RemoteIterator()` (C++ destructor) and the
+   server closes all on connection close.
+4. **Connection death.** If the cevm conn to luxd's db server drops
+   mid-batch, BuildBlock fails with a clear error and luxd kills the
+   VM. No silent data corruption. cevm does NOT retry — the failure is
+   surfaced to the caller via the `bool, std::string& err` return.
+5. **`load_persisted` uses `snapshot_with_prefix`.** The base ZapDB
+   interface gets a `snapshot_with_prefix(prefix) -> vector<pair<K,V>>`
+   method. `LocalZapDB` keeps the in-memory map walk; `RemoteZapDB`
+   implements it as `IteratorNew(start=nil, prefix=prefix)` →
+   `IteratorNext` loop → `IteratorRelease`. Same shape, different
+   cost (network round trips per batch); acceptable since
+   `load_persisted` runs once at Initialize.
+6. **Backwards compat.** The cevm Initialize handler always read the
+   `dbServerAddr` field off the wire and silently ignored it. With this
+   run, an empty `dbServerAddr` (Go side passing "") causes cevm to fall
+   back to `LocalZapDB(chain_data_dir + "/cevm-zapdb.bin")`. Path
+   renamed from `cevm-gdatabase.bin` to keep "no on-disk artifacts when
+   wired to luxd" provable: the existence of `cevm-zapdb.bin` is
+   diagnostic of misconfiguration.
+7. **macOS codesign.** Every cevm rebuild needs `codesign --force
+   --sign -` on the installed plugin or dylib loader rejects it.
+8. **No retries, no defer.** The user has standing instructions: pure
+   ZAP path, no temporary fallback in production. The fallback path
+   exists only for `cevm-genesis-parity` (standalone tool that has no
+   luxd) and unit tests; there is no operator-visible toggle.
+
+## What stays
+
+- Inbound `ZapServer` (lifecycle) — unchanged. cevm still serves
+  Initialize/BuildBlock/etc. on its existing inbound ZAP listener.
+- Existing zapwire framing — unchanged. Both new endpoints reuse it.
+- `zapwire.InitializeRequest.DBServerAddr` — unchanged shape; we now
+  populate it on the Go side and consume it on the cevm side.
+- The `cevm-gdatabase.bin` artifact path is renamed to `cevm-zapdb.bin`
+  but only `LocalZapDB` ever creates it; production deployments get
+  zero on-disk files in `chain_data_dir` from cevm itself (luxd's
+  zapdb owns the bytes).
