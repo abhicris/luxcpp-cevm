@@ -4,7 +4,8 @@
 #pragma once
 
 #include "eth_mpt.hpp"
-#include "gdatabase.hpp"
+#include "zapdb.hpp"
+#include "zapdb_client.hpp"
 #include "tx.hpp"
 #include "zap_server.hpp"
 
@@ -643,6 +644,7 @@ public:
         network_id_ = network_id;
         chain_data_dir_ = chain_data_dir;
         genesis_bytes_ = genesis_bytes;
+        db_server_addr_ = db_server_addr;
 
         parse_genesis(genesis_bytes);
 
@@ -1498,9 +1500,11 @@ private:
                 static_cast<unsigned long long>(canonical_block_timestamp_));
     }
 
-    // Persistence is now gdatabase-backed (see gdatabase.hpp). The legacy
-    // persist_path()/cevm-state.bin v2 file format is gone. Keys live in
-    // gdb_ under fixed-byte prefixes; one batched write per persist() call.
+    // Persistence is ZAP-rpcdb backed (see zapdb.hpp + zapdb_client.hpp).
+    // When db_server_addr_ is non-empty (luxd-spawned plugin), zapdb_ is a
+    // RemoteZapDB dialing luxd's ZAP db listener; when empty (standalone
+    // tests), zapdb_ is a LocalZapDB file-backed map. Keys live under
+    // fixed-byte prefixes; one batched write per persist() call.
     static constexpr uint8_t KP_HEIGHT = 0x01;     // u64 BE → 32-byte block id
     static constexpr uint8_t KP_BLOCK  = 0x02;     // 32-byte block id → encoded block
     static constexpr uint8_t KP_META   = 0x03;     // single-byte key → meta blob
@@ -1513,16 +1517,34 @@ private:
     {
         if (chain_data_dir_.empty()) return "";
         ::mkdir(chain_data_dir_.c_str(), 0700);
-        return chain_data_dir_ + "/cevm-gdatabase.bin";
+        return chain_data_dir_ + "/cevm-zapdb.bin";
     }
 
-    void ensure_gdb_open_locked_()
+    void ensure_zapdb_open_locked_()
     {
-        if (gdb_) return;
+        if (zapdb_) return;
+
+        // Production path: luxd populated db_server_addr_ — dial it.
+        if (!db_server_addr_.empty()) {
+            auto remote = std::make_unique<RemoteZapDB>(db_server_addr_);
+            std::string err;
+            if (!remote->dial(err)) {
+                fprintf(stderr,
+                        "[cevm] zapdb: cannot dial luxd db listener at %s: %s\n",
+                        db_server_addr_.c_str(), err.c_str());
+                return;
+            }
+            zapdb_ = std::move(remote);
+            fprintf(stderr, "[cevm] zapdb: connected to luxd db listener at %s\n",
+                    db_server_addr_.c_str());
+            return;
+        }
+
+        // Test/standalone path: file-backed local map.
         const auto path = persist_path();
         if (path.empty()) return;
-        gdb_ = std::make_unique<LocalGDatabase>(path);
-        fprintf(stderr, "[cevm] gdatabase opened at %s\n", path.c_str());
+        zapdb_ = std::make_unique<LocalZapDB>(path);
+        fprintf(stderr, "[cevm] zapdb: opened local file at %s\n", path.c_str());
     }
 
     static void put_u32_be(std::vector<uint8_t>& out, uint32_t v)
@@ -1668,8 +1690,8 @@ private:
 
     void persist()
     {
-        ensure_gdb_open_locked_();
-        if (!gdb_) return;
+        ensure_zapdb_open_locked_();
+        if (!zapdb_) return;
 
         Batch batch;
 
@@ -1712,21 +1734,21 @@ private:
         }
 
         std::string err;
-        if (!gdb_->write_batch(batch, err)) {
-            fprintf(stderr, "[cevm] gdatabase persist failed: %s\n", err.c_str());
+        if (!zapdb_->write_batch(batch, err)) {
+            fprintf(stderr, "[cevm] zapdb persist failed: %s\n", err.c_str());
         }
     }
 
     bool load_persisted()
     {
-        ensure_gdb_open_locked_();
-        if (!gdb_) return false;
+        ensure_zapdb_open_locked_();
+        if (!zapdb_) return false;
 
         std::string err;
 
         // Meta.
         Value meta_v;
-        if (!gdb_->get(make_key(KP_META, nullptr, 0), meta_v, err)) {
+        if (!zapdb_->get(make_key(KP_META, nullptr, 0), meta_v, err)) {
             return false;
         }
         if (meta_v.size() < 32 + 32 + 8) return false;
@@ -1735,8 +1757,8 @@ private:
         highest_height_ = get_u64_be(meta_v.data() + 64);
 
         // Blocks.
-        auto block_kvs = static_cast<LocalGDatabase&>(*gdb_).snapshot_with_prefix(
-            make_key(KP_BLOCK, nullptr, 0));
+        auto block_kvs = zapdb_->snapshot_with_prefix(
+            make_key(KP_BLOCK, nullptr, 0), err);
         for (const auto& [k, v] : block_kvs) {
             if (k.size() != 1 + 32) continue;
             BlockId id;
@@ -1745,8 +1767,8 @@ private:
         }
 
         // Height index.
-        auto h_kvs = static_cast<LocalGDatabase&>(*gdb_).snapshot_with_prefix(
-            make_key(KP_HEIGHT, nullptr, 0));
+        auto h_kvs = zapdb_->snapshot_with_prefix(
+            make_key(KP_HEIGHT, nullptr, 0), err);
         for (const auto& [k, v] : h_kvs) {
             if (k.size() != 1 + 8 || v.size() != 32) continue;
             const uint64_t h = get_u64_be(k.data() + 1);
@@ -1757,8 +1779,8 @@ private:
         }
 
         // Accounts.
-        auto a_kvs = static_cast<LocalGDatabase&>(*gdb_).snapshot_with_prefix(
-            make_key(KP_ACCT, nullptr, 0));
+        auto a_kvs = zapdb_->snapshot_with_prefix(
+            make_key(KP_ACCT, nullptr, 0), err);
         for (const auto& [k, v] : a_kvs) {
             if (k.size() != 1 + 20) continue;
             evmc::address addr{};
@@ -1791,8 +1813,8 @@ private:
         }
 
         // Receipts per block.
-        auto r_kvs = static_cast<LocalGDatabase&>(*gdb_).snapshot_with_prefix(
-            make_key(KP_RCPTS, nullptr, 0));
+        auto r_kvs = zapdb_->snapshot_with_prefix(
+            make_key(KP_RCPTS, nullptr, 0), err);
         for (const auto& [k, v] : r_kvs) {
             if (k.size() != 1 + 32) continue;
             BlockId bid;
@@ -1803,8 +1825,8 @@ private:
         }
 
         // tx_index.
-        auto ti_kvs = static_cast<LocalGDatabase&>(*gdb_).snapshot_with_prefix(
-            make_key(KP_TXIDX, nullptr, 0));
+        auto ti_kvs = zapdb_->snapshot_with_prefix(
+            make_key(KP_TXIDX, nullptr, 0), err);
         for (const auto& [k, v] : ti_kvs) {
             if (k.size() != 1 + 32 || v.size() != 36) continue;
             evmc::bytes32 h{};
@@ -1816,8 +1838,8 @@ private:
         }
 
         // tx_raw.
-        auto tr_kvs = static_cast<LocalGDatabase&>(*gdb_).snapshot_with_prefix(
-            make_key(KP_TXRAW, nullptr, 0));
+        auto tr_kvs = zapdb_->snapshot_with_prefix(
+            make_key(KP_TXRAW, nullptr, 0), err);
         for (const auto& [k, v] : tr_kvs) {
             if (k.size() != 1 + 32) continue;
             evmc::bytes32 h{};
@@ -1837,7 +1859,7 @@ private:
         }
 
         fprintf(stderr,
-                "[cevm] gdatabase loaded: blocks=%zu last_accepted=%s height=%llu addrs=%zu "
+                "[cevm] zapdb loaded: blocks=%zu last_accepted=%s height=%llu addrs=%zu "
                 "receipts_blks=%zu tx_index=%zu\n",
                 blocks_.size(), hex_encode(last_accepted_.data(), 32).c_str(),
                 static_cast<unsigned long long>(highest_height_),
@@ -2745,13 +2767,14 @@ private:
     std::unordered_map<evmc::bytes32, std::vector<uint8_t>, B32Hash> tx_raw_;
     std::unordered_map<BlockId, std::vector<TxReceipt>, Hash32> block_receipts_;
 
-    // C.2 — gdatabase-backed persistence. Replaces the v2 cevm-state.bin
-    // file format with a Has/Get/Put/Delete/WriteBatch kv store that has
-    // the same wire shape as ~/work/lux/node/proto/zap/rpcdb. Today the
-    // implementation is `LocalGDatabase` (file-backed under chain_data_dir);
-    // tomorrow it can be a `ZapGDatabaseClient` dialing dbServerAddr
-    // without changing any caller in this file.
-    std::unique_ptr<GDatabase> gdb_;
+    // ZAP-rpcdb backed persistence. Has/Get/Put/Delete/WriteBatch kv
+    // store with the same wire shape as ~/work/lux/node/proto/zap/rpcdb.
+    // When db_server_addr_ is non-empty (luxd-spawned plugin), zapdb_
+    // is a RemoteZapDB dialing luxd's ZAP db listener; when empty
+    // (standalone/test), it is a LocalZapDB file-backed map at
+    // chain_data_dir/cevm-zapdb.bin.
+    std::unique_ptr<ZapDB> zapdb_;
+    std::string db_server_addr_;
 
     HttpRpcServer rpc_;
     bool rpc_started_ = false;

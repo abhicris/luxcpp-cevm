@@ -1,16 +1,19 @@
 // Copyright (C) 2026, Lux Partners Limited. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// gdatabase: a Has/Get/Put/Delete/Batch kv store with the same wire shape
+// zapdb: a Has/Get/Put/Delete/Batch kv store with the same wire shape
 // as ~/work/lux/node/proto/zap/rpcdb (Has/Get/Put/Delete/WriteBatch).
 //
-// This run ships the *interface* and an embedded local backend. The same
-// interface can be re-implemented later as a ZAP outbound client to luxd's
-// gdatabase server when one exists on the ZAP transport (today luxd's
-// ZAP path leaves dbServerAddr empty — the gRPC path is the only one
-// wired end-to-end). Decomplecting persistence from the v2 file format is
-// the load-bearing change here; the local-vs-remote choice becomes a
-// different concrete `GDatabase` subclass without touching StateDB.
+// Two concrete backends:
+//   * LocalZapDB   — embedded file-backed map; for cevm-genesis-parity
+//                    and unit tests when no luxd is present.
+//   * RemoteZapDB  — outbound ZAP client dialing luxd's ZAP db listener;
+//                    THE production path when running as a VM plugin
+//                    (lives in zapdb_client.hpp, not here).
+//
+// The interface intentionally exposes `snapshot_with_prefix` because
+// cevm's load_persisted walks fixed-byte prefixes; both backends
+// implement it (local: in-memory map walk, remote: iterator protocol).
 
 #pragma once
 
@@ -64,12 +67,13 @@ private:
     std::vector<Entry> ops_;
 };
 
-// Database interface. Concrete implementations: LocalGDatabase below
-// (embedded, file-backed) and a future ZapGDatabaseClient (outbound dial).
-class GDatabase
+// Database interface. Concrete implementations: LocalZapDB below
+// (embedded, file-backed) and RemoteZapDB in zapdb_client.hpp
+// (outbound ZAP client).
+class ZapDB
 {
 public:
-    virtual ~GDatabase() = default;
+    virtual ~ZapDB() = default;
 
     // Returns true on success, false on not-found. err out param non-empty
     // on hard error (closed, IO failure).
@@ -93,23 +97,32 @@ public:
 
     virtual bool write_batch(const Batch& b, std::string& err) = 0;
 
+    // Pull all (key, value) pairs whose key starts with `prefix`. Used by
+    // load_persisted to enumerate persisted blocks/state under fixed
+    // prefix bytes. LocalZapDB walks its in-memory map under the lock;
+    // RemoteZapDB issues one IteratorNew + IteratorNext loop +
+    // IteratorRelease.
+    virtual std::vector<std::pair<Key, Value>> snapshot_with_prefix(
+        const Key& prefix, std::string& err) = 0;
+
     virtual bool close(std::string& err) = 0;
 };
 
-// LocalGDatabase: file-backed kv store. A single binary file at
-// <data_dir>/cevm-gdatabase.bin holds the entire kv map. On open, the
-// file is mmap-loaded into memory_; mutations buffer in memory and
-// commit on write_batch (atomic rename). Suitable as a stand-in for a
-// remote gdatabase server while keeping the wire interface unchanged.
+// LocalZapDB: file-backed kv store. A single binary file at
+// <data_dir>/cevm-zapdb.bin holds the entire kv map. On open, the
+// file is loaded into memory_; mutations buffer in memory and
+// commit on write_batch (atomic rename). For cevm-genesis-parity
+// and unit tests; production cevm dials a RemoteZapDB at
+// dbServerAddr.
 //
 // On-disk format:
-//   magic: "GDB\0\0\0\0\1" (8 bytes)
+//   magic: "ZDB\0\0\0\0\1" (8 bytes)
 //   u32 nkeys
 //   for each: u32 keylen, key, u32 vallen, val
-class LocalGDatabase final : public GDatabase
+class LocalZapDB final : public ZapDB
 {
 public:
-    explicit LocalGDatabase(std::string path) : path_(std::move(path))
+    explicit LocalZapDB(std::string path) : path_(std::move(path))
     {
         load_from_disk();
     }
@@ -168,11 +181,10 @@ public:
     // Diagnostic: number of keys currently in the store.
     size_t size_locked() const { return store_.size(); }
 
-    // Iterator helper for code that needs to enumerate. (No streaming —
-    // pulls a snapshot of the matching subset under the lock.) Used by
-    // load_persisted to walk keys with a prefix.
-    std::vector<std::pair<Key, Value>> snapshot_with_prefix(const Key& prefix)
+    std::vector<std::pair<Key, Value>> snapshot_with_prefix(
+        const Key& prefix, std::string& err) override
     {
+        (void)err;
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<std::pair<Key, Value>> out;
         for (const auto& [k, v] : store_) {
@@ -184,7 +196,7 @@ public:
     }
 
 private:
-    static constexpr const char* MAGIC = "GDB\0\0\0\0\1";
+    static constexpr const char* MAGIC = "ZDB\0\0\0\0\1";
     static constexpr size_t MAGIC_LEN = 8;
 
     void load_from_disk()
@@ -196,7 +208,7 @@ private:
         if (f.gcount() != static_cast<std::streamsize>(MAGIC_LEN)) return;
         if (std::memcmp(magic, MAGIC, MAGIC_LEN) != 0) {
             std::fprintf(stderr,
-                         "[cevm] gdatabase: magic mismatch in %s; ignoring file\n",
+                         "[cevm] zapdb: magic mismatch in %s; ignoring file\n",
                          path_.c_str());
             return;
         }
@@ -218,7 +230,7 @@ private:
             if (vn) f.read(reinterpret_cast<char*>(v.data()), vn);
             store_.emplace(std::move(k), std::move(v));
         }
-        std::fprintf(stderr, "[cevm] gdatabase: loaded %u keys from %s\n",
+        std::fprintf(stderr, "[cevm] zapdb: loaded %u keys from %s\n",
                      nkeys, path_.c_str());
     }
 
@@ -226,7 +238,7 @@ private:
     {
         const std::string tmp = path_ + ".tmp";
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { err = "gdatabase: cannot open " + tmp; return false; }
+        if (!f) { err = "zapdb: cannot open " + tmp; return false; }
         f.write(MAGIC, MAGIC_LEN);
         auto write_u32 = [&](uint32_t v) {
             uint8_t b[4] = {
@@ -247,7 +259,7 @@ private:
         f.flush();
         f.close();
         if (::rename(tmp.c_str(), path_.c_str()) != 0) {
-            err = "gdatabase: rename failed";
+            err = "zapdb: rename failed";
             return false;
         }
         return true;
