@@ -193,6 +193,34 @@ endif()
 
 set(include_dir ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+# lux-zap-core: canonical C++ ZAP wire codec (Layer A — framing, reqID
+# multiplexing). Header-only INTERFACE library exposing
+# lux::zap::{Reader, Writer, ZapClient, ZapServer}. cevm's
+# RpcdbZapClient (bin/cevm/rpcdb_zap_client.hpp) consumes
+# lux::zap::ZapClient as the outbound transport; future
+# RpcdbQuicClient slots in beside it.
+#
+# Prefer an installed package when available; fall back to a sibling-dir
+# checkout at ~/work/luxcpp/zap-cpp-core for in-tree iteration.
+if(NOT TARGET lux::zap-core)
+    find_package(lux-zap-core 0.1 CONFIG QUIET)
+    if(NOT lux-zap-core_FOUND)
+        set(_lux_zap_core_src "${CMAKE_CURRENT_SOURCE_DIR}/../zap-cpp-core")
+        if(EXISTS "${_lux_zap_core_src}/CMakeLists.txt")
+            set(LUX_ZAP_CORE_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+            set(LUX_ZAP_CORE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+            add_subdirectory(${_lux_zap_core_src}
+                             ${CMAKE_BINARY_DIR}/_deps/lux-zap-core
+                             EXCLUDE_FROM_ALL)
+        else()
+            message(FATAL_ERROR
+                "lux-zap-core not found via find_package and no sibling "
+                "checkout at ${_lux_zap_core_src}. Either install "
+                "lux-zap-core or clone it next to cevm.")
+        endif()
+    endif()
+endif()
+
 enable_testing()
 add_subdirectory(lib)
 

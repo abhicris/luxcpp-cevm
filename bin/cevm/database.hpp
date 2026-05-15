@@ -1,19 +1,22 @@
 // Copyright (C) 2026, Lux Partners Limited. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// zapdb: a Has/Get/Put/Delete/Batch kv store with the same wire shape
-// as ~/work/lux/node/proto/zap/rpcdb (Has/Get/Put/Delete/WriteBatch).
+// database.hpp: cevm's transport-agnostic kv-store interface.
 //
-// Two concrete backends:
-//   * LocalZapDB   — embedded file-backed map; for cevm-genesis-parity
-//                    and unit tests when no luxd is present.
-//   * RemoteZapDB  — outbound ZAP client dialing luxd's ZAP db listener;
-//                    THE production path when running as a VM plugin
-//                    (lives in zapdb_client.hpp, not here).
+//   cevm::Database  — Has/Get/Put/Delete/Batch/snapshot_with_prefix
 //
-// The interface intentionally exposes `snapshot_with_prefix` because
-// cevm's load_persisted walks fixed-byte prefixes; both backends
-// implement it (local: in-memory map walk, remote: iterator protocol).
+// Concrete backends:
+//   * LocalDatabase    — embedded file-backed map (cevm-genesis-parity,
+//                        unit tests, standalone dev runs).
+//   * RpcdbZapClient   — outbound rpcdb client over the ZAP transport,
+//                        dials luxd's ZAP rpcdb server. Production path
+//                        when running as a VM plugin. Lives in
+//                        rpcdb_zap_client.hpp.
+//
+// The interface intentionally names the WHAT (a kv store) not the HOW
+// (ZAP transport). A future RpcdbQuicClient slots in beside the ZAP
+// variant without the interface caring. Wire shape for rpcdb is shared
+// with ~/work/lux/node/proto/zap/rpcdb (Has/Get/Put/Delete/WriteBatch).
 
 #pragma once
 
@@ -67,13 +70,13 @@ private:
     std::vector<Entry> ops_;
 };
 
-// Database interface. Concrete implementations: LocalZapDB below
-// (embedded, file-backed) and RemoteZapDB in zapdb_client.hpp
-// (outbound ZAP client).
-class ZapDB
+// Database: transport-agnostic Has/Get/Put/Delete/Batch kv interface.
+// Concrete implementations: LocalDatabase below (embedded, file-backed)
+// and RpcdbZapClient in rpcdb_zap_client.hpp (outbound rpcdb over ZAP).
+class Database
 {
 public:
-    virtual ~ZapDB() = default;
+    virtual ~Database() = default;
 
     // Returns true on success, false on not-found. err out param non-empty
     // on hard error (closed, IO failure).
@@ -99,8 +102,8 @@ public:
 
     // Pull all (key, value) pairs whose key starts with `prefix`. Used by
     // load_persisted to enumerate persisted blocks/state under fixed
-    // prefix bytes. LocalZapDB walks its in-memory map under the lock;
-    // RemoteZapDB issues one IteratorNew + IteratorNext loop +
+    // prefix bytes. LocalDatabase walks its in-memory map under the lock;
+    // RpcdbZapClient issues one IteratorNew + IteratorNext loop +
     // IteratorRelease.
     virtual std::vector<std::pair<Key, Value>> snapshot_with_prefix(
         const Key& prefix, std::string& err) = 0;
@@ -108,21 +111,20 @@ public:
     virtual bool close(std::string& err) = 0;
 };
 
-// LocalZapDB: file-backed kv store. A single binary file at
-// <data_dir>/cevm-zapdb.bin holds the entire kv map. On open, the
-// file is loaded into memory_; mutations buffer in memory and
-// commit on write_batch (atomic rename). For cevm-genesis-parity
-// and unit tests; production cevm dials a RemoteZapDB at
-// dbServerAddr.
+// LocalDatabase: file-backed kv store. A single binary file at
+// <data_dir>/cevm-zapdb.bin holds the entire kv map. On open, the file
+// is loaded into memory_; mutations buffer in memory and commit on
+// write_batch (atomic rename). For cevm-genesis-parity and unit tests;
+// production cevm dials a RpcdbZapClient at db_server_addr.
 //
-// On-disk format:
+// On-disk format (unchanged from prior versions for binary compat):
 //   magic: "ZDB\0\0\0\0\1" (8 bytes)
 //   u32 nkeys
 //   for each: u32 keylen, key, u32 vallen, val
-class LocalZapDB final : public ZapDB
+class LocalDatabase final : public Database
 {
 public:
-    explicit LocalZapDB(std::string path) : path_(std::move(path))
+    explicit LocalDatabase(std::string path) : path_(std::move(path))
     {
         load_from_disk();
     }
@@ -208,7 +210,7 @@ private:
         if (f.gcount() != static_cast<std::streamsize>(MAGIC_LEN)) return;
         if (std::memcmp(magic, MAGIC, MAGIC_LEN) != 0) {
             std::fprintf(stderr,
-                         "[cevm] zapdb: magic mismatch in %s; ignoring file\n",
+                         "[cevm] db: magic mismatch in %s; ignoring file\n",
                          path_.c_str());
             return;
         }
@@ -230,7 +232,7 @@ private:
             if (vn) f.read(reinterpret_cast<char*>(v.data()), vn);
             store_.emplace(std::move(k), std::move(v));
         }
-        std::fprintf(stderr, "[cevm] zapdb: loaded %u keys from %s\n",
+        std::fprintf(stderr, "[cevm] db: loaded %u keys from %s\n",
                      nkeys, path_.c_str());
     }
 
@@ -238,7 +240,7 @@ private:
     {
         const std::string tmp = path_ + ".tmp";
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { err = "zapdb: cannot open " + tmp; return false; }
+        if (!f) { err = "db: cannot open " + tmp; return false; }
         f.write(MAGIC, MAGIC_LEN);
         auto write_u32 = [&](uint32_t v) {
             uint8_t b[4] = {
@@ -259,7 +261,7 @@ private:
         f.flush();
         f.close();
         if (::rename(tmp.c_str(), path_.c_str()) != 0) {
-            err = "zapdb: rename failed";
+            err = "db: rename failed";
             return false;
         }
         return true;

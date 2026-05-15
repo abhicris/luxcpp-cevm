@@ -4,8 +4,8 @@
 #pragma once
 
 #include "eth_mpt.hpp"
-#include "zapdb.hpp"
-#include "zapdb_client.hpp"
+#include "database.hpp"
+#include "rpcdb_zap_client.hpp"
 #include "tx.hpp"
 #include "zap_server.hpp"
 
@@ -1500,11 +1500,11 @@ private:
                 static_cast<unsigned long long>(canonical_block_timestamp_));
     }
 
-    // Persistence is ZAP-rpcdb backed (see zapdb.hpp + zapdb_client.hpp).
-    // When db_server_addr_ is non-empty (luxd-spawned plugin), zapdb_ is a
-    // RemoteZapDB dialing luxd's ZAP db listener; when empty (standalone
-    // tests), zapdb_ is a LocalZapDB file-backed map. Keys live under
-    // fixed-byte prefixes; one batched write per persist() call.
+    // Persistence is rpcdb-backed (see database.hpp + rpcdb_zap_client.hpp).
+    // When db_server_addr_ is non-empty (luxd-spawned plugin), db_ is a
+    // RpcdbZapClient dialing luxd's ZAP rpcdb listener; when empty
+    // (standalone tests), db_ is a LocalDatabase file-backed map. Keys
+    // live under fixed-byte prefixes; one batched write per persist() call.
     static constexpr uint8_t KP_HEIGHT = 0x01;     // u64 BE → 32-byte block id
     static constexpr uint8_t KP_BLOCK  = 0x02;     // 32-byte block id → encoded block
     static constexpr uint8_t KP_META   = 0x03;     // single-byte key → meta blob
@@ -1520,13 +1520,13 @@ private:
         return chain_data_dir_ + "/cevm-zapdb.bin";
     }
 
-    void ensure_zapdb_open_locked_()
+    void ensure_db_open_locked_()
     {
-        if (zapdb_) return;
+        if (db_) return;
 
         // Production path: luxd populated db_server_addr_ — dial it.
         if (!db_server_addr_.empty()) {
-            auto remote = std::make_unique<RemoteZapDB>(db_server_addr_);
+            auto remote = std::make_unique<RpcdbZapClient>(db_server_addr_);
             std::string err;
             if (!remote->dial(err)) {
                 fprintf(stderr,
@@ -1534,7 +1534,7 @@ private:
                         db_server_addr_.c_str(), err.c_str());
                 return;
             }
-            zapdb_ = std::move(remote);
+            db_ = std::move(remote);
             fprintf(stderr, "[cevm] zapdb: connected to luxd db listener at %s\n",
                     db_server_addr_.c_str());
             return;
@@ -1543,7 +1543,7 @@ private:
         // Test/standalone path: file-backed local map.
         const auto path = persist_path();
         if (path.empty()) return;
-        zapdb_ = std::make_unique<LocalZapDB>(path);
+        db_ = std::make_unique<LocalDatabase>(path);
         fprintf(stderr, "[cevm] zapdb: opened local file at %s\n", path.c_str());
     }
 
@@ -1690,8 +1690,8 @@ private:
 
     void persist()
     {
-        ensure_zapdb_open_locked_();
-        if (!zapdb_) return;
+        ensure_db_open_locked_();
+        if (!db_) return;
 
         Batch batch;
 
@@ -1734,21 +1734,21 @@ private:
         }
 
         std::string err;
-        if (!zapdb_->write_batch(batch, err)) {
+        if (!db_->write_batch(batch, err)) {
             fprintf(stderr, "[cevm] zapdb persist failed: %s\n", err.c_str());
         }
     }
 
     bool load_persisted()
     {
-        ensure_zapdb_open_locked_();
-        if (!zapdb_) return false;
+        ensure_db_open_locked_();
+        if (!db_) return false;
 
         std::string err;
 
         // Meta.
         Value meta_v;
-        if (!zapdb_->get(make_key(KP_META, nullptr, 0), meta_v, err)) {
+        if (!db_->get(make_key(KP_META, nullptr, 0), meta_v, err)) {
             return false;
         }
         if (meta_v.size() < 32 + 32 + 8) return false;
@@ -1757,7 +1757,7 @@ private:
         highest_height_ = get_u64_be(meta_v.data() + 64);
 
         // Blocks.
-        auto block_kvs = zapdb_->snapshot_with_prefix(
+        auto block_kvs = db_->snapshot_with_prefix(
             make_key(KP_BLOCK, nullptr, 0), err);
         for (const auto& [k, v] : block_kvs) {
             if (k.size() != 1 + 32) continue;
@@ -1767,7 +1767,7 @@ private:
         }
 
         // Height index.
-        auto h_kvs = zapdb_->snapshot_with_prefix(
+        auto h_kvs = db_->snapshot_with_prefix(
             make_key(KP_HEIGHT, nullptr, 0), err);
         for (const auto& [k, v] : h_kvs) {
             if (k.size() != 1 + 8 || v.size() != 32) continue;
@@ -1779,7 +1779,7 @@ private:
         }
 
         // Accounts.
-        auto a_kvs = zapdb_->snapshot_with_prefix(
+        auto a_kvs = db_->snapshot_with_prefix(
             make_key(KP_ACCT, nullptr, 0), err);
         for (const auto& [k, v] : a_kvs) {
             if (k.size() != 1 + 20) continue;
@@ -1813,7 +1813,7 @@ private:
         }
 
         // Receipts per block.
-        auto r_kvs = zapdb_->snapshot_with_prefix(
+        auto r_kvs = db_->snapshot_with_prefix(
             make_key(KP_RCPTS, nullptr, 0), err);
         for (const auto& [k, v] : r_kvs) {
             if (k.size() != 1 + 32) continue;
@@ -1825,7 +1825,7 @@ private:
         }
 
         // tx_index.
-        auto ti_kvs = zapdb_->snapshot_with_prefix(
+        auto ti_kvs = db_->snapshot_with_prefix(
             make_key(KP_TXIDX, nullptr, 0), err);
         for (const auto& [k, v] : ti_kvs) {
             if (k.size() != 1 + 32 || v.size() != 36) continue;
@@ -1838,7 +1838,7 @@ private:
         }
 
         // tx_raw.
-        auto tr_kvs = zapdb_->snapshot_with_prefix(
+        auto tr_kvs = db_->snapshot_with_prefix(
             make_key(KP_TXRAW, nullptr, 0), err);
         for (const auto& [k, v] : tr_kvs) {
             if (k.size() != 1 + 32) continue;
@@ -2767,13 +2767,13 @@ private:
     std::unordered_map<evmc::bytes32, std::vector<uint8_t>, B32Hash> tx_raw_;
     std::unordered_map<BlockId, std::vector<TxReceipt>, Hash32> block_receipts_;
 
-    // ZAP-rpcdb backed persistence. Has/Get/Put/Delete/WriteBatch kv
-    // store with the same wire shape as ~/work/lux/node/proto/zap/rpcdb.
-    // When db_server_addr_ is non-empty (luxd-spawned plugin), zapdb_
-    // is a RemoteZapDB dialing luxd's ZAP db listener; when empty
-    // (standalone/test), it is a LocalZapDB file-backed map at
+    // rpcdb-backed persistence. Has/Get/Put/Delete/WriteBatch kv store
+    // with the same wire shape as ~/work/lux/node/proto/zap/rpcdb. When
+    // db_server_addr_ is non-empty (luxd-spawned plugin), db_ is a
+    // RpcdbZapClient dialing luxd's ZAP rpcdb listener; when empty
+    // (standalone/test), it is a LocalDatabase file-backed map at
     // chain_data_dir/cevm-zapdb.bin.
-    std::unique_ptr<ZapDB> zapdb_;
+    std::unique_ptr<Database> db_;
     std::string db_server_addr_;
 
     HttpRpcServer rpc_;

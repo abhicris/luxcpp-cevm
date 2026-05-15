@@ -975,7 +975,10 @@ add_executable(cevm
     ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/main.cpp
 )
 target_compile_features(cevm PRIVATE cxx_std_20)
-target_link_libraries(cevm PRIVATE evm-state evm-gpu evm evmc::evmc intx::intx nlohmann_json::nlohmann_json)
+target_link_libraries(cevm PRIVATE
+    evm-state evm-gpu evm evmc::evmc intx::intx nlohmann_json::nlohmann_json
+    lux::zap-core
+)
 if(LUXCPP_GPU_FOUND)
     target_link_libraries(cevm PRIVATE luxgpu_core_static)
 endif()
