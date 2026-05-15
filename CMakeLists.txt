@@ -47,8 +47,15 @@ cable_set_build_type(DEFAULT Release CONFIGURATION_TYPES Release Debug)
 
 include(Hunter/init)
 
-project(evm LANGUAGES CXX C OBJCXX)
+project(evm LANGUAGES CXX C)
 set(PROJECT_VERSION 0.19.0)
+
+# Objective-C++ is macOS-only (Metal GPU host shims live in .mm files).
+# Gating prevents Linux builds from failing with
+#   "c++: error: language objective-c++ not recognized".
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 # CUDA backend (optional). Requires CUDA Toolkit 11.8+.
 # Targets compute capability 7.0+ (Turing, Ampere, Hopper, Ada).
