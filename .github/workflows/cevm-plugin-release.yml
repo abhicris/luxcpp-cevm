@@ -525,11 +525,14 @@ jobs:
         # NOTE: this uses qemu-user via binfmt to run --help only. Real
         # functional validation must occur on native arm64 hardware
         # before tag promotion. See CI-PREMORTEM.md §2.
+        # Use debian:bookworm-slim to match the cross-build glibc (2.36).
+        # bullseye is glibc 2.31 — the cevm binary cross-built in bookworm
+        # requires GLIBC_2.32 through 2.36 symbols.
         run: |
           docker run --rm --privileged tonistiigi/binfmt --install arm64 || true
           docker run --rm --platform=linux/arm64 \
             -v "$PWD/build-arm64/bin":/b:ro \
-            debian:bullseye-slim \
+            debian:bookworm-slim \
             bash -c "
               set -eux
               apt-get update -qq
