@@ -195,6 +195,13 @@ jobs:
             debian:bullseye-slim \
             bash -c "
               set -eux
+              # libgomp1 = libgomp.so.1 (OpenMP runtime). cevm pulls it in
+              # via -fopenmp; -static-libgcc/-static-libstdc++ does not cover
+              # libgomp because OpenMP is GPL-with-exception, not part of
+              # libgcc/libstdc++. Install it in the verify image so that
+              # ldd resolves and --help can run.
+              apt-get update -qq
+              apt-get install -qy --no-install-recommends libgomp1
               ldd /bin-test/cevm || true
               /bin-test/cevm --help
             "
@@ -358,7 +365,13 @@ jobs:
           docker run --rm \
             -v "$PWD/build/bin":/bin-test:ro \
             debian:bullseye-slim \
-            bash -c "ldd /bin-test/cevm || true; /bin-test/cevm --help"
+            bash -c "
+              set -eux
+              apt-get update -qq
+              apt-get install -qy --no-install-recommends libgomp1
+              ldd /bin-test/cevm || true
+              /bin-test/cevm --help
+            "
 
       - name: Package
         run: |
@@ -466,7 +479,7 @@ jobs:
               set -eux
               apt-get update -q
               apt-get install -qy --no-install-recommends \
-                ca-certificates cmake ninja-build git \
+                ca-certificates cmake ninja-build git file \
                 g++ g++-aarch64-linux-gnu
               cd /src
               # Install lux-zap-core (header-only INTERFACE) to /src/.zap-install
@@ -517,7 +530,12 @@ jobs:
           docker run --rm --platform=linux/arm64 \
             -v "$PWD/build-arm64/bin":/b:ro \
             debian:bullseye-slim \
-            /b/cevm --help
+            bash -c "
+              set -eux
+              apt-get update -qq
+              apt-get install -qy --no-install-recommends libgomp1
+              /b/cevm --help
+            "
 
       - name: Package
         run: |
