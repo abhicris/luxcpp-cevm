@@ -28,6 +28,17 @@
 #include <utility>
 #include <vector>
 
+// Commercial GPU gate. When cevm is built with the GPU state backend (Metal
+// or CUDA) we link the luxfi/license C archive and call
+// lux_license_require_feature_or_die("gpu") at the BackendFactory entry
+// point. CPU-only builds do not link the license library and reject any
+// non-CPU CEVM_BACKEND request at compile time.
+//
+// Define CEVM_HAS_LICENSE_CHECK from CMake when liblux_license is linked.
+#ifdef CEVM_HAS_LICENSE_CHECK
+#include "lux_license.h"
+#endif
+
 namespace cevm::state
 {
 
@@ -77,6 +88,48 @@ std::unique_ptr<StateBackend> make_cuda_backend();
 class BackendFactory
 {
 public:
+    // GPU license gate. Two entry points:
+    //
+    //   enforce_gpu_license_or_die — fail-closed. Used when the operator
+    //   *explicitly* asked for a GPU backend (CEVM_BACKEND={metal,cuda}
+    //   or preferred=Metal/Cuda). Aborts the process on missing/invalid
+    //   license. CPU-only builds reject the call at compile time.
+    //
+    //   gpu_license_available — non-throwing probe. Used by the auto-
+    //   probe path so unlicensed installs silently fall back to CPU
+    //   without a noisy error. CPU-only builds always return false.
+    //
+    // The "gpu" scope name matches license docs + `lux-license issue
+    // --scope gpu` convention.
+    static void enforce_gpu_license_or_die(Backend b)
+    {
+        if (b != Backend::Metal && b != Backend::Cuda) return;
+#ifdef CEVM_HAS_LICENSE_CHECK
+        lux_license_require_feature_or_die("gpu");
+#else
+        std::fprintf(stderr,
+            "[cevm] FATAL: GPU backend (%s) requested but this build of "
+            "cevm has no license check compiled in.\n"
+            "       cevm GPU paths are commercial-only. Rebuild against "
+            "luxfi/license (sibling at ~/work/lux/license), or run with "
+            "CEVM_BACKEND=cpu.\n", backend_name(b));
+        std::exit(1);
+#endif
+    }
+
+    static bool gpu_license_available() noexcept
+    {
+#ifdef CEVM_HAS_LICENSE_CHECK
+        auto* c = lux_license_load_from_env();
+        if (c == nullptr) return false;
+        const bool ok = lux_license_has_feature(c, "gpu") != 0;
+        lux_license_free(c);
+        return ok;
+#else
+        return false;
+#endif
+    }
+
     static std::unique_ptr<StateBackend> create(
         Backend preferred = Backend::Cpu)
     {
@@ -93,6 +146,7 @@ public:
             }
             if (s == "metal")
             {
+                enforce_gpu_license_or_die(Backend::Metal);
                 auto b = make_metal_backend();
                 if (b == nullptr)
                 {
@@ -107,6 +161,7 @@ public:
             }
             if (s == "cuda")
             {
+                enforce_gpu_license_or_die(Backend::Cuda);
                 auto b = make_cuda_backend();
                 if (b == nullptr)
                 {
@@ -126,6 +181,7 @@ public:
 
         if (preferred == Backend::Metal)
         {
+            enforce_gpu_license_or_die(Backend::Metal);
             if (auto b = make_metal_backend())
             {
                 std::fprintf(stderr, "[cevm] state backend: metal\n");
@@ -134,6 +190,7 @@ public:
         }
         else if (preferred == Backend::Cuda)
         {
+            enforce_gpu_license_or_die(Backend::Cuda);
             if (auto b = make_cuda_backend())
             {
                 std::fprintf(stderr, "[cevm] state backend: cuda\n");
@@ -141,15 +198,20 @@ public:
             }
         }
 
-        if (auto b = make_metal_backend())
+        // Auto-probe path: only attempt GPU when the license actually
+        // entitles it. Unlicensed installs silently fall through to CPU.
+        if (gpu_license_available())
         {
-            std::fprintf(stderr, "[cevm] state backend: metal (auto)\n");
-            return b;
-        }
-        if (auto b = make_cuda_backend())
-        {
-            std::fprintf(stderr, "[cevm] state backend: cuda (auto)\n");
-            return b;
+            if (auto b = make_metal_backend())
+            {
+                std::fprintf(stderr, "[cevm] state backend: metal (auto)\n");
+                return b;
+            }
+            if (auto b = make_cuda_backend())
+            {
+                std::fprintf(stderr, "[cevm] state backend: cuda (auto)\n");
+                return b;
+            }
         }
         std::fprintf(stderr, "[cevm] state backend: cpu (auto fallback)\n");
         return make_cpu_backend();

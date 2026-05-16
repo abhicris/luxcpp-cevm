@@ -1003,6 +1003,66 @@ target_include_directories(cevm-genesis-parity PRIVATE
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
 )
 
+# Phase G — Commercial license gate for GPU backends.
+#
+# cevm CPU paths stay BSD-3 / Apache-2.0, no license dep. cevm GPU paths
+# (Metal, CUDA) require a valid Lux commercial license at runtime. The
+# luxfi/license C archive (BSD-3, free to obtain) is built from the sibling
+# repo at ${CMAKE_CURRENT_SOURCE_DIR}/../../../../lux/license and linked
+# into cevm-state-backend. Without it, cevm-state-backend still builds and
+# runs CPU-only; any attempt to select metal or cuda exits(1).
+set(LUX_LICENSE_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../lux/license"
+    CACHE PATH "Path to sibling luxfi/license checkout")
+set(LUX_LICENSE_FOUND FALSE)
+if(EXISTS "${LUX_LICENSE_DIR}/capi/lux_license.go")
+    find_program(GO_EXECUTABLE go)
+    if(GO_EXECUTABLE)
+        # Build the c-archive once at configure time. cgo emits a stable
+        # ABI; if the underlying Go source changes, re-run cmake to pick
+        # it up. CGO_ENABLED is required for c-archive mode.
+        set(_lux_license_out "${CMAKE_CURRENT_BINARY_DIR}/lux-license")
+        file(MAKE_DIRECTORY "${_lux_license_out}")
+        message(STATUS "lux-license: building c-archive from ${LUX_LICENSE_DIR}/capi")
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env
+                CGO_ENABLED=1
+                GOWORK=off
+                ${GO_EXECUTABLE} build
+                    -buildmode=c-archive
+                    -trimpath
+                    -o ${_lux_license_out}/liblux_license.a
+                    ./capi
+            WORKING_DIRECTORY "${LUX_LICENSE_DIR}"
+            RESULT_VARIABLE _lux_license_rc
+            OUTPUT_VARIABLE _lux_license_stdout
+            ERROR_VARIABLE  _lux_license_stderr)
+        if(_lux_license_rc EQUAL 0 AND EXISTS "${_lux_license_out}/liblux_license.a")
+            add_library(lux::license STATIC IMPORTED)
+            set_target_properties(lux::license PROPERTIES
+                IMPORTED_LOCATION "${_lux_license_out}/liblux_license.a"
+                INTERFACE_INCLUDE_DIRECTORIES "${LUX_LICENSE_DIR}/capi/include")
+            if(APPLE)
+                # cgo c-archive needs CoreFoundation + Security for its
+                # default Go runtime. Same as any other cgo binary.
+                set_property(TARGET lux::license APPEND PROPERTY
+                    INTERFACE_LINK_LIBRARIES
+                    "-framework CoreFoundation"
+                    "-framework Security")
+            endif()
+            set(LUX_LICENSE_FOUND TRUE)
+            message(STATUS "lux-license: archive built at ${_lux_license_out}/liblux_license.a")
+        else()
+            message(WARNING
+                "lux-license: go build failed (rc=${_lux_license_rc}): ${_lux_license_stderr}")
+        endif()
+    else()
+        message(STATUS "lux-license: go not found in PATH, skipping commercial GPU gate")
+    endif()
+else()
+    message(STATUS "lux-license: sibling not found at ${LUX_LICENSE_DIR}, GPU paths will fail-closed at runtime")
+endif()
+
 # Phase F — Native GPU state-backend abstraction.
 #
 # Three backends behind one interface (cevm::state::StateBackend):
@@ -1025,6 +1085,10 @@ target_include_directories(cevm-state-backend PUBLIC
     $<BUILD_INTERFACE:${include_dir}>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
 )
+if(LUX_LICENSE_FOUND)
+    target_link_libraries(cevm-state-backend PUBLIC lux::license)
+    target_compile_definitions(cevm-state-backend PUBLIC CEVM_HAS_LICENSE_CHECK=1)
+endif()
 if(APPLE)
     target_sources(cevm-state-backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/state_backend_metal.mm
@@ -1082,6 +1146,53 @@ target_include_directories(cevm-state-hash-bench PRIVATE
     $<BUILD_INTERFACE:${include_dir}>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
 )
+
+# Phase G — commercial license gate test. Self-execs four scenarios:
+#   1. CPU + no license       → exit 0
+#   2. Metal + no license     → exit 1
+#   3. Metal + dev gpu token  → exit 0
+#   4. Metal + dev dex token  → exit 1
+# Scenarios 3+4 shell out to `lux-license issue --dev`; we ensure the CLI
+# is built and put its path in the env at test time.
+add_executable(cevm-gpu-license-test
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/gpu_license_test.cpp
+)
+target_compile_features(cevm-gpu-license-test PRIVATE cxx_std_20)
+target_link_libraries(cevm-gpu-license-test PRIVATE cevm-state-backend)
+target_include_directories(cevm-gpu-license-test PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm>
+    $<BUILD_INTERFACE:${include_dir}>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+)
+if(LUX_LICENSE_FOUND)
+    # Build the lux-license CLI once, point the test at it.
+    set(_lux_license_cli "${_lux_license_out}/lux-license")
+    if(NOT EXISTS "${_lux_license_cli}")
+        message(STATUS "lux-license: building CLI from ${LUX_LICENSE_DIR}/cmd/lux-license")
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E env
+                CGO_ENABLED=0
+                GOWORK=off
+                ${GO_EXECUTABLE} build
+                    -trimpath
+                    -o ${_lux_license_cli}
+                    ./cmd/lux-license
+            WORKING_DIRECTORY "${LUX_LICENSE_DIR}"
+            RESULT_VARIABLE _lux_license_cli_rc
+            OUTPUT_VARIABLE _lux_license_cli_stdout
+            ERROR_VARIABLE  _lux_license_cli_stderr)
+        if(NOT _lux_license_cli_rc EQUAL 0)
+            message(WARNING
+                "lux-license CLI build failed (rc=${_lux_license_cli_rc}): ${_lux_license_cli_stderr}")
+        endif()
+    endif()
+    if(EXISTS "${_lux_license_cli}")
+        add_test(NAME cevm-gpu-license COMMAND cevm-gpu-license-test)
+        set_property(TEST cevm-gpu-license PROPERTY
+            ENVIRONMENT "LUX_LICENSE_CLI=${_lux_license_cli}")
+    endif()
+endif()
 
 # Unified GPU pipeline test (consensus + EVM + FHE on same device)
 if(APPLE AND LUXCPP_GPU_FOUND)
