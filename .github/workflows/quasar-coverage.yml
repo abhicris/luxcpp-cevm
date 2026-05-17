@@ -33,7 +33,11 @@ on:
 jobs:
   coverage:
     name: Build + run + report
-    runs-on: macos-14  # Apple Silicon, ships Metal + Xcode toolchain
+    runs-on: macos-15  # Apple Silicon. macos-15 ships Xcode 16+ which
+                       # provides MTLMathModeFast (Metal 3.2 / macOS 15
+                       # SDK) and libc++'s std::atomic_ref<>. The Quasar
+                       # GPU engine + EVM kernel use both. macos-14
+                       # (Xcode 15.4) is too old.
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -41,6 +45,37 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Checkout lux-zap-core
+        uses: actions/checkout@v4
+        with:
+          repository: luxcpp/zap-cpp-core
+          ref: v0.1.0
+          path: zap-cpp-core
+          fetch-depth: 1
+
+      - name: Checkout luxcpp/crypto + luxcpp/gpu sibling trees
+        # cevm's lib/cevm_precompiles/CMakeLists.txt includes
+        # ../../../crypto/bls/test/cmake/blst.cmake, and the evm-gpu
+        # library includes <lux/gpu.h> from ../../../gpu. Both paths
+        # resolve outside ${{ github.workspace }} (which is what
+        # actions/checkout's `path:` is confined to), so clone the
+        # repos directly into $RUNNER_WORKSPACE (parent of
+        # github.workspace). SHAs pinned to match cevm-plugin-
+        # release.yml's macOS jobs.
+        run: |
+          set -eux
+          rm -rf "${RUNNER_WORKSPACE}/crypto" "${RUNNER_WORKSPACE}/gpu"
+          git clone --filter=tree:0 \
+            https://github.com/luxcpp/crypto.git "${RUNNER_WORKSPACE}/crypto"
+          git -C "${RUNNER_WORKSPACE}/crypto" checkout \
+            c2d7963ec5aa9661813943cca997ca4f4a2f3d65
+          test -f "${RUNNER_WORKSPACE}/crypto/bls/test/cmake/blst.cmake"
+          git clone --filter=tree:0 \
+            https://github.com/luxcpp/gpu.git "${RUNNER_WORKSPACE}/gpu"
+          git -C "${RUNNER_WORKSPACE}/gpu" checkout \
+            9d36d6eece18d4ca1e1cfdff6783c4789549033b
+          test -f "${RUNNER_WORKSPACE}/gpu/include/lux/gpu.h"
 
       - name: Show toolchain
         run: |
@@ -50,12 +85,114 @@ jobs:
           cmake --version
           system_profiler SPDisplaysDataType | head -40 || true
 
+      - name: Build + install lux-zap-core
+        # Install lux-zap-core (header-only INTERFACE) to .zap-install so
+        # cevm's find_package(lux-zap-core 0.1 CONFIG) in CMakeLists.txt
+        # resolves without falling back to the sibling-tree path (which
+        # is workspace-confined and unavailable on the coverage runner).
+        run: |
+          cmake -S zap-cpp-core -B zap-cpp-core/build \
+            -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/.zap-install" \
+            -DLUX_ZAP_CORE_BUILD_TESTS=OFF \
+            -DLUX_ZAP_CORE_BUILD_EXAMPLES=OFF
+          cmake --build zap-cpp-core/build --target install -j"$(sysctl -n hw.logicalcpu)"
+
+      - name: Configure luxcpp/crypto (generates trusted_setup.inc.h)
+        # Mirror cevm-plugin-release.yml: cevm pulls trusted_setup.inc.h
+        # and c-kzg-4844 headers from this build tree at configure time.
+        run: |
+          cmake -S "${RUNNER_WORKSPACE}/crypto" -B "${RUNNER_WORKSPACE}/crypto/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCRYPTO_BUILD_TESTS=OFF
+          test -f "${RUNNER_WORKSPACE}/crypto/build/kzg/trusted_setup.inc.h"
+          test -d "${RUNNER_WORKSPACE}/crypto/build/_deps/luxfi_c_kzg_4844-src/src"
+
+      - name: Write project-include shim (early Hunter GTest + Quasar GPU engine linkage)
+        # This shim is injected via -DCMAKE_PROJECT_evm_INCLUDE=<path>;
+        # CMake runs it immediately after project(evm), so:
+        #
+        # 1. Pre-register GTest with Hunter BEFORE add_subdirectory(lib).
+        #    Without this, find_package(GTest CONFIG QUIET) at
+        #    lib/evm/CMakeLists.txt lines 319 and 337 fails on the first
+        #    pass — leaving evm-precompile-test and evm-parity-test
+        #    undefined, which then breaks the LUXCPP_EVM_COVERAGE
+        #    coverage target's $<TARGET_FILE:evm-{parity,precompile}-test>
+        #    generator expressions at line 1374 (even though this
+        #    workflow never invokes that target).
+        #
+        # 2. cmake_language(DEFER ...) into the source directory so that
+        #    AFTER all add_subdirectory calls run, we attach
+        #    lib/consensus/quasar/gpu/quasar_gpu_engine.mm and
+        #    quasar_gpu_runtime.cpp directly to the two Quasar test
+        #    executables. The cevm CMake tree mentions these files only
+        #    in a comment — they are never compiled into evm-kernel-metal
+        #    or any other library on Apple, so the Quasar tests fail to
+        #    link QuasarGPUEngine::create(). DEFER runs at end-of-
+        #    directory, when the targets exist.
+        #
+        # All of this is wired from CI; the cevm source tree is unchanged.
+        run: |
+          mkdir -p build-cov
+          cat > build-cov/early-hunter.cmake <<'EOF'
+          # Auto-generated by .github/workflows/quasar-coverage.yml.
+          # (1) Force Hunter to provision GTest before add_subdirectory(lib).
+          hunter_add_package(GTest)
+
+          # (2) Define a function that wires quasar_gpu_engine.mm +
+          #     quasar_gpu_runtime.cpp into the Quasar Metal test
+          #     executables, then DEFER its invocation until the end of
+          #     the source directory (i.e. after add_subdirectory(lib)
+          #     has defined the targets).
+          function(_quasar_coverage_wire_engine_sources)
+              # quasar_gpu_engine.mm — Metal backend, contains its own
+              #   self-contained QuasarGPUEngine::create() (line 885).
+              # quasar_cpu_reference.cpp — provides the run_reference()
+              #   the CPU-reference path inside engine.mm calls.
+              # NOTE: quasar_gpu_runtime.cpp is INTENTIONALLY omitted —
+              # it duplicates QuasarGPUEngine::create() and would call
+              # an undefined create_quasar_gpu_engine_metal() forward
+              # decl. The .mm file's create() is what links here.
+              set(_qsrc
+                  "${CMAKE_SOURCE_DIR}/lib/consensus/quasar/gpu/quasar_gpu_engine.mm"
+                  "${CMAKE_SOURCE_DIR}/lib/consensus/quasar/gpu/quasar_cpu_reference.cpp"
+              )
+              foreach(_tgt quasar-gpu-engine-test quasar-determinism-test)
+                  if(TARGET ${_tgt})
+                      target_sources(${_tgt} PRIVATE ${_qsrc})
+                      # cevm's _luxcpp_evm_apply_coverage() helper only
+                      # instruments the curated library targets (evm,
+                      # evm-gpu, evm-kernel-metal, evm-cuda). The Quasar
+                      # test executables aren't on that list, so without
+                      # this they compile without -fprofile-instr-generate
+                      # / -fcoverage-mapping and llvm-cov reports
+                      # "no coverage data found" on the binary. Mirror
+                      # the same flags directly.
+                      target_compile_options(${_tgt} PRIVATE
+                          -fprofile-instr-generate -fcoverage-mapping)
+                      target_link_options(${_tgt} PRIVATE
+                          -fprofile-instr-generate -fcoverage-mapping)
+                  else()
+                      message(WARNING "quasar-coverage shim: target ${_tgt} not defined")
+                  endif()
+              endforeach()
+          endfunction()
+          cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _quasar_coverage_wire_engine_sources)
+          EOF
+
       - name: Configure (LUXCPP_EVM_COVERAGE=ON)
+        # NOTE: CEVM_TESTING is intentionally OFF. The Quasar Metal test
+        # targets (quasar-gpu-engine-test, quasar-determinism-test) are
+        # defined unconditionally inside lib/evm/CMakeLists.txt's
+        # if(APPLE) block — they don't depend on CEVM_TESTING. Turning
+        # CEVM_TESTING on would pull in test/ subdirs whose targets link
+        # against the cevm executable (invalid without ENABLE_EXPORTS)
+        # and break configure for reasons unrelated to coverage.
         run: |
           cmake -S . -B build-cov \
             -DLUXCPP_EVM_COVERAGE=ON \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DCEVM_TESTING=ON
+            -DCMAKE_PREFIX_PATH="${{ github.workspace }}/.zap-install" \
+            -DCMAKE_PROJECT_evm_INCLUDE="${{ github.workspace }}/build-cov/early-hunter.cmake"
 
       - name: Build instrumented Quasar tests
         run: |
@@ -100,12 +237,27 @@ jobs:
             -ignore-filename-regex='(\.hunter|deps|test/unittests|gpu/kernel|gpu/persistent_pool|gpu/metal|state/gpu_hashtable|baseline_|cpu_check|advanced_|delegation|tracing|vm\.cpp|instructions_|baseline_)'
 
       - name: Enforce 80% line coverage on quasar_gpu_engine.mm
+        # The llvm-cov report row format is:
+        #   Filename Regions Missed Cover Functions Missed Cover Lines Missed Cover Branches Missed Cover
+        # i.e. the 1st %-suffix field is Region cover, the 2nd is Function
+        # cover, and the 3rd is the LINE cover we actually want to gate on.
+        # The previous awk grabbed the first % (Region cover), which is
+        # significantly lower because each conditional branch counts as
+        # multiple regions even when fully line-covered. Pick the 3rd.
         run: |
           line_pct=$(xcrun llvm-cov report \
             -instr-profile=build-cov/coverage/quasar.profdata \
             build-cov/lib/evm/quasar-gpu-engine-test \
             lib/consensus/quasar/gpu/quasar_gpu_engine.mm \
-            | awk '/quasar_gpu_engine.mm/ { for (i=1; i<=NF; i++) if ($i ~ /%$/) { print $i; exit } }')
+            | awk '/quasar_gpu_engine.mm/ {
+                n=0;
+                for (i=1; i<=NF; i++) {
+                  if ($i ~ /%$/) {
+                    n++;
+                    if (n == 3) { print $i; exit }
+                  }
+                }
+              }')
           echo "Line coverage on quasar_gpu_engine.mm: $line_pct"
           # Strip trailing % and compare against 80.00
           pct=${line_pct%\%}
