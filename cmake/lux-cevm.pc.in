@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: lux-cevm
+Description: Lux GPU-accelerated EVM (libevm + libevm-gpu) for parallel block execution
+URL: https://github.com/luxfi/luxcpp
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -Wl,-rpath,${libdir} @LUX_CEVM_LIBS@
+Libs.private: @LUX_CEVM_PRIVATE_LIBS@
+Cflags: -I${includedir} -I${includedir}/cevm/lib/evm/gpu

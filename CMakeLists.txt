@@ -251,8 +251,8 @@ endif()
 if(TARGET evm-bench-state)
     list(APPEND install_targets evm-bench-state)
 endif()
-if(TARGET cevm)
-    list(APPEND install_targets cevm)
+if(TARGET cevm-bin)
+    list(APPEND install_targets cevm-bin)
 endif()
 
 set_target_properties(
@@ -269,5 +269,81 @@ install(TARGETS ${install_targets} EXPORT evmTargets
 
 install(DIRECTORY ${include_dir}/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# =============================================================================
+# pkg-config: lux-cevm = libevm + libevm-gpu
+# =============================================================================
+#
+# Consumed by:
+#   lux/evmgpu/core/parallel/gpu_evm.go
+#   lux/chains/evm/cevm/cevm_cgo.go
+#
+# libevm-gpu only builds on APPLE (Metal kernel hosts) or when -DCEVM_CUDA=ON.
+# We ship the .pc unconditionally; consumers that link -levm-gpu on a Linux
+# build without CUDA will get a link-time error pointing at the missing lib.
+install(TARGETS evm
+    EXPORT cevmLuxPCTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Compose the full cevm static-library set. evm-gpu pulls in symbols from
+# the kernel host, metal host shim, precompile service and luxgpu backend;
+# all of them must ship with libevm-gpu or the consumer's link step fails
+# with undefined-symbol errors. Mirrors the old hand-rolled cgo block.
+set(_lux_cevm_extra_libs
+    evm-gpu
+    evm-kernel-metal
+    evm-metal-hosts
+    evm-host-bridge
+    evm-precompiles
+    evm-state
+    evm-stm
+    evm-gpu-state
+    cevm-state-backend
+    evm-unified-pipeline
+    precompile-service
+    cevm_precompiles
+    cevm_bls_kzg_canonical_cpu
+)
+set(LUX_CEVM_LIBS "-levm")
+foreach(_lib IN LISTS _lux_cevm_extra_libs)
+    if(TARGET ${_lib})
+        install(TARGETS ${_lib}
+            EXPORT cevmLuxPCTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        set(LUX_CEVM_LIBS "${LUX_CEVM_LIBS} -l${_lib}")
+    endif()
+endforeach()
+
+# Install the GPU bridge header so cgo consumers (#include "go_bridge.h")
+# find it via ${includedir}/cevm/lib/evm/gpu/ which is in lux-cevm.pc Cflags.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/lib/evm/gpu/go_bridge.h)
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/lib/evm/gpu/go_bridge.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cevm/lib/evm/gpu)
+endif()
+
+if(APPLE)
+    # luxgpu is the unified GPU backend that evm-gpu's metal host wraps.
+    # Take it from the system install so we don't double-install it.
+    # C++ exception/RTTI symbols (__cxa_throw, __gxx_personality_v0) are
+    # pulled from libc++.dylib. Foundation/Metal frameworks for the Metal
+    # host shim. Everything goes in Libs: (not Libs.private:) because cgo
+    # invokes pkg-config --libs without --static, so Libs.private is silently
+    # dropped from the link line.
+    set(LUX_CEVM_LIBS
+        "${LUX_CEVM_LIBS} -lluxgpu -lc++ -framework Metal -framework Foundation")
+    set(LUX_CEVM_PRIVATE_LIBS "")
+else()
+    set(LUX_CEVM_LIBS "${LUX_CEVM_LIBS} -lluxgpu -lstdc++")
+    set(LUX_CEVM_PRIVATE_LIBS "")
+endif()
+
+configure_file(cmake/lux-cevm.pc.in
+    ${CMAKE_CURRENT_BINARY_DIR}/lux-cevm.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lux-cevm.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
 cable_add_archive_package()
