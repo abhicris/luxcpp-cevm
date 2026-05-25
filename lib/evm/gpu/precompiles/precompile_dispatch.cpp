@@ -104,10 +104,19 @@ namespace
 // Weak references — resolved if the corresponding GPU object is linked in.
 extern "C" __attribute__((weak)) void evm_precompile_install_metal(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_cuda(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_wgpu(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_metal(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_cuda(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_point_eval_metal(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_dex_match_metal(void* dispatcher);
+// CUDA wrappers for the precompiles where GPU dispatch beats CPU on the
+// per-call workload. SHA256 / RIPEMD160 / BLAKE2F were considered and
+// dropped — single-call hash precompiles with small inputs are
+// dispatch-overhead bound, CPU wins. ECADD / ECMUL similarly too cheap.
+// What remains: large MODEXP, BN256 pairing. Same weak-symbol pattern
+// means a build without one of these wrappers still links.
+extern "C" __attribute__((weak)) void evm_precompile_install_modexp_cuda(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_bn256_cuda(void* dispatcher);
 }  // namespace
 
 std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
@@ -125,10 +134,21 @@ std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
         evm_precompile_install_dex_match_metal(d.get());
 #endif
 #if defined(EVM_CUDA)
+    // Order matches precompile address (0x01..0x11). A wrapper that probes
+    // CUDA at install time and leaves CPU bound is fine — the dispatcher
+    // tracks the bound backend via set(), not via which installer ran.
     if (evm_precompile_install_cuda)
-        evm_precompile_install_cuda(d.get());
+        evm_precompile_install_cuda(d.get());                  // 0x01 ECRECOVER
+    if (evm_precompile_install_modexp_cuda)
+        evm_precompile_install_modexp_cuda(d.get());           // 0x05 MODEXP (large mod_len)
+    if (evm_precompile_install_bn256_cuda)
+        evm_precompile_install_bn256_cuda(d.get());            // 0x06..0x08 BN256 (pairing)
     if (evm_precompile_install_bls12_381_cuda)
-        evm_precompile_install_bls12_381_cuda(d.get());
+        evm_precompile_install_bls12_381_cuda(d.get());        // 0x0a..0x11 BLS12-381 + KZG
+#endif
+#if defined(EVM_WGPU)
+    if (evm_precompile_install_wgpu)
+        evm_precompile_install_wgpu(d.get());
 #endif
 
     return d;

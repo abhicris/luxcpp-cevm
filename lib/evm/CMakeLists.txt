@@ -65,8 +65,26 @@ add_library(evm
 )
 target_compile_features(evm PUBLIC cxx_std_20)
 target_link_libraries(evm PUBLIC evmc::evmc intx::intx PRIVATE cevm::precompiles)
+
+# Generate a build-time alias dir so that `#include <cevm/foo.hpp>` resolves
+# to `lib/evm/foo.hpp`. Historical naming: the upstream `evmone` was renamed
+# `cevm`, then later renamed `evm` (commit 1e745d6b) without updating the
+# 28 test files that still write `<cevm/*.hpp>`. The shim directory
+# preserves the test-source spelling without touching all 28 files.
+set(_cevm_include_shim "${CMAKE_CURRENT_BINARY_DIR}/_include_shim")
+file(MAKE_DIRECTORY "${_cevm_include_shim}/cevm")
+file(GLOB _cevm_evm_headers
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
+)
+foreach(_hdr IN LISTS _cevm_evm_headers)
+    get_filename_component(_hdr_name "${_hdr}" NAME)
+    file(CREATE_LINK "${_hdr}" "${_cevm_include_shim}/cevm/${_hdr_name}" SYMBOLIC)
+endforeach()
+
 target_include_directories(evm PUBLIC
     $<BUILD_INTERFACE:${include_dir}>$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    $<BUILD_INTERFACE:${_cevm_include_shim}>
 )
 
 if(CEVM_X86_64_ARCH_LEVEL GREATER_EQUAL 2)
@@ -124,11 +142,39 @@ set(LUXCPP_GPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../gpu" CACHE PATH "Path t
 if(EXISTS "${LUXCPP_GPU_DIR}/CMakeLists.txt")
     set(LUX_GPU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(LUX_GPU_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    # luxcpp/metal is pulled in transitively by luxcpp/gpu. Its tests live
+    # outside cevm's CTest surface (they need wider GPU fixtures), so keep
+    # them off here to avoid the spurious "Not Run" ctest failures from
+    # un-built test_ntt/test_fhe/test_tensor/test_buffer/test_all binaries.
+    set(LUX_METAL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory("${LUXCPP_GPU_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/luxcpp-gpu" EXCLUDE_FROM_ALL)
     set(LUXCPP_GPU_FOUND TRUE)
 else()
     message(STATUS "luxcpp/gpu not found at ${LUXCPP_GPU_DIR}, GPU state hashing disabled")
     set(LUXCPP_GPU_FOUND FALSE)
+endif()
+
+# WGPU backend (optional). Adds the WGSL kernels and the precompile-dispatch
+# installer, and defines EVM_WGPU on evm-gpu so gpu_dispatch.cpp surfaces the
+# GPU_WGPU backend in available_backends() and routes through run_wgpu().
+#
+# Off by default. Turn on with `-DLUX_CEVM_ENABLE_WGSL=ON`. Independent of
+# Metal / CUDA — all three GPU backends can be enabled at the same time.
+option(LUX_CEVM_ENABLE_WGSL "Enable WebGPU/WGSL backend for cevm" OFF)
+
+# Kernel source dirs — canonical homes (one home per backend, Hickey-style).
+# Override via -D<VAR>=<dir> if you have a private kernel source tree.
+if(NOT LUX_CEVM_KERNEL_DIR_METAL)
+    set(LUX_CEVM_KERNEL_DIR_METAL
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../metal/src/shaders/cevm")
+endif()
+if(NOT LUX_CEVM_KERNEL_DIR_CUDA)
+    set(LUX_CEVM_KERNEL_DIR_CUDA
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../cuda/kernels/cevm")
+endif()
+if(NOT LUX_CEVM_KERNEL_DIR_WGSL)
+    set(LUX_CEVM_KERNEL_DIR_WGSL
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../webgpu/kernels/wgsl/cevm")
 endif()
 
 # GPU / parallel execution sources (compiled into a static lib for the benchmark)
@@ -163,24 +209,28 @@ _luxcpp_evm_apply_coverage(evm-gpu)
 # direct CUDA path.
 if(CEVM_CUDA)
     add_library(evm-cuda STATIC
-        gpu/cuda/keccak256.cu
+        # Device kernels — canonical home: luxcpp/cuda/kernels/cevm/
+        ${LUX_CEVM_KERNEL_DIR_CUDA}/keccak256.cu
+        ${LUX_CEVM_KERNEL_DIR_CUDA}/tx_validate.cu
+        ${LUX_CEVM_KERNEL_DIR_CUDA}/state_table.cu
+        ${LUX_CEVM_KERNEL_DIR_CUDA}/block_stm.cu
+        ${LUX_CEVM_KERNEL_DIR_CUDA}/evm_kernel.cu
+        # Host shims stay alongside the cevm host code (they call into
+        # the kernels via NVCC-emitted symbols).
         gpu/cuda/keccak_host.cpp
         gpu/cuda/keccak_host.hpp
-        gpu/cuda/tx_validate.cu
         gpu/cuda/tx_validate_host.cpp
         gpu/cuda/tx_validate_host.hpp
-        gpu/cuda/state_table.cu
         gpu/cuda/state_table_host.cpp
         gpu/cuda/state_table_host.hpp
-        gpu/cuda/block_stm.cu
         gpu/cuda/block_stm_host.cpp
         gpu/cuda/block_stm_host.hpp
-        gpu/cuda/evm_kernel.cu
         gpu/cuda/evm_kernel_host.cpp
         gpu/cuda/evm_kernel_host.hpp
-        # QuasarGPU CUDA backend (mirror of lib/consensus/quasar/gpu/quasar_wave.metal +
-        # quasar_gpu_engine.mm). Same QuasarGPUEngine API, persistent CTAs.
-        ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_wave.cu
+        # QuasarGPU CUDA backend. Wave kernel canonical home is
+        # luxcpp/cuda/kernels/cevm/quasar/; engine_cuda.cpp stays in
+        # cevm/lib/consensus/quasar/gpu/ (host glue).
+        ${LUX_CEVM_KERNEL_DIR_CUDA}/quasar/quasar_wave.cu
         ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_gpu_engine_cuda.cpp
     )
     # On non-Apple CUDA-only builds, evm-kernel-metal is not built, so the
@@ -214,6 +264,128 @@ if(CEVM_CUDA)
     target_compile_definitions(evm-cuda PUBLIC EVM_CUDA)
     target_link_libraries(evm-gpu PUBLIC evm-cuda)
     _luxcpp_evm_apply_coverage(evm-cuda)
+endif()
+
+# WGPU backend (optional). Adds the WGSL kernel host engine, the precompile-
+# dispatch installer, and the embedded WGSL source header. Defines EVM_WGPU
+# on evm-gpu so gpu_dispatch.cpp surfaces the GPU_WGPU backend in
+# available_backends() and routes through run_wgpu().
+#
+# The kernels themselves are .wgsl text at the canonical home
+# luxcpp/webgpu/kernels/wgsl/cevm/ — validated by the WGSL syntax test below
+# and dispatched at runtime through wgpu_engine.cpp.
+if(LUX_CEVM_ENABLE_WGSL)
+    # Embed the WGSL kernel sources as raw-string literals. Generates
+    # wgsl_sources_cevm.h in the build dir so wgpu_engine.cpp has no runtime
+    # filesystem dependency. Mirrors aivm/CMakeLists.txt's _AIVM_WGSL_HEADER
+    # generation step.
+    set(_CEVM_WGSL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/gpu/wgpu/wgsl_sources_cevm.h")
+    set(_CEVM_WGSL_FILES   keccak256.wgsl)
+    set(_CEVM_WGSL_NAMES   Keccak256)
+    file(WRITE ${_CEVM_WGSL_HEADER}
+        "// Auto-generated by cevm/lib/evm/CMakeLists.txt — do not edit.\n"
+        "// Source: ${LUX_CEVM_KERNEL_DIR_WGSL}/*.wgsl\n"
+        "#pragma once\n\n")
+    list(LENGTH _CEVM_WGSL_FILES _N)
+    math(EXPR _LAST "${_N} - 1")
+    foreach(i RANGE 0 ${_LAST})
+        list(GET _CEVM_WGSL_FILES ${i} _SRC)
+        list(GET _CEVM_WGSL_NAMES ${i} _NAME)
+        file(READ ${LUX_CEVM_KERNEL_DIR_WGSL}/${_SRC} _CONTENT)
+        file(APPEND ${_CEVM_WGSL_HEADER}
+            "// ---- ${_SRC} ----\n"
+            "static constexpr char kCevmWGSL_${_NAME}[] = R\"CEVMWGSL(\n${_CONTENT}\n)CEVMWGSL\";\n\n")
+    endforeach()
+
+    add_library(evm-wgpu STATIC
+        gpu/wgpu/precompile_dispatch_wgpu.cpp
+        gpu/wgpu/wgpu_engine.cpp
+        gpu/wgpu/wgpu_engine.hpp
+    )
+    target_compile_features(evm-wgpu PUBLIC cxx_std_20)
+    target_include_directories(evm-wgpu PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../>
+        $<BUILD_INTERFACE:${include_dir}>
+    )
+    target_include_directories(evm-wgpu PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/gpu/wgpu)
+    target_link_libraries(evm-wgpu PUBLIC evm evmc::evmc intx::intx)
+
+    # Wire EVM_WGPU into evm-gpu so dispatcher routes through GPU_WGPU.
+    target_compile_definitions(evm-gpu PUBLIC EVM_WGPU)
+    target_compile_definitions(evm-wgpu PUBLIC EVM_WGPU)
+    target_link_libraries(evm-gpu PUBLIC evm-wgpu)
+    _luxcpp_evm_apply_coverage(evm-wgpu)
+
+    # Locate wgpu-native — same pattern as aivm/CMakeLists.txt. Dawn first
+    # (full Google reference impl), then wgpu-native (Rust impl, Homebrew on
+    # macOS). Off by default on macOS (Metal is the canonical macOS GPU
+    # backend); ON when wgpu-native is found and the user opts in via
+    # LUX_CEVM_ENABLE_WGSL=ON.
+    set(_cevm_webgpu_found FALSE)
+    find_package(Dawn QUIET)
+    if(Dawn_FOUND)
+        target_link_libraries(evm-wgpu PRIVATE Dawn::dawn)
+        target_compile_definitions(evm-wgpu PRIVATE LUX_CEVM_HAS_WGPU_RUNTIME=1)
+        set(_cevm_webgpu_found TRUE)
+        message(STATUS "evm-wgpu: linking against Dawn")
+    endif()
+    if(NOT _cevm_webgpu_found)
+        # wgpu-native (Homebrew + the upstream tarballs) ships a flat
+        # `webgpu.h` + `wgpu.h` pair under <prefix>/include. Mirror the
+        # aivm flat-include convention — the C++ source uses
+        # `#include <webgpu.h>` directly.
+        find_path(_CEVM_WGPU_INCLUDE webgpu.h
+            HINTS /opt/homebrew/include /usr/local/include /usr/include)
+        find_library(_CEVM_WGPU_LIB NAMES wgpu_native wgpu
+            HINTS /opt/homebrew/lib /usr/local/lib /usr/lib)
+        if(_CEVM_WGPU_INCLUDE AND _CEVM_WGPU_LIB)
+            target_include_directories(evm-wgpu PRIVATE ${_CEVM_WGPU_INCLUDE})
+            target_link_libraries(evm-wgpu PRIVATE ${_CEVM_WGPU_LIB})
+            target_compile_definitions(evm-wgpu PRIVATE
+                LUX_CEVM_HAS_WGPU_RUNTIME=1
+                LUX_CEVM_HAS_WGPU_NATIVE=1)
+            set(_cevm_webgpu_found TRUE)
+            message(STATUS "evm-wgpu: linking against wgpu-native (${_CEVM_WGPU_LIB})")
+        endif()
+    endif()
+    if(NOT _cevm_webgpu_found)
+        message(STATUS "evm-wgpu: no WebGPU runtime found — driver compiles to stub")
+    endif()
+
+    # Register the WGSL kernel directory with CTest. Reuses the syntax
+    # checker from webgpu/tests if it's present. Canonical home lives at
+    # luxcpp/webgpu/kernels/wgsl/cevm/ — exercised so the .wgsl ports don't
+    # silently rot.
+    set(_cevm_wgsl_dir "${LUX_CEVM_KERNEL_DIR_WGSL}")
+    set(_webgpu_syntax_src
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../webgpu/tests/test_wgsl_syntax.cpp")
+    if(EXISTS "${_webgpu_syntax_src}")
+        add_executable(cevm-wgsl-syntax
+            "${_webgpu_syntax_src}")
+        target_include_directories(cevm-wgsl-syntax PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../webgpu/tests")
+        target_compile_definitions(cevm-wgsl-syntax PRIVATE
+            WGSL_KERNEL_DIR="${_cevm_wgsl_dir}")
+        target_compile_features(cevm-wgsl-syntax PRIVATE cxx_std_20)
+        add_test(NAME cevm-wgsl-syntax COMMAND cevm-wgsl-syntax)
+    endif()
+
+    # WGSL keccak smoke test — verifies the wgpu_engine dispatches the
+    # keccak256_batch_variable kernel and the output matches the well-known
+    # KAT (Ethereum-flavoured keccak256("") and keccak256("abc")). When the
+    # wgpu runtime isn't present, the test compiles and is skipped at
+    # runtime via wgpu_backend::runtime_available().
+    if(_cevm_webgpu_found)
+        add_executable(cevm-wgsl-keccak-smoke
+            ${CMAKE_CURRENT_SOURCE_DIR}/gpu/wgpu/test_wgsl_keccak_smoke.cpp)
+        target_compile_features(cevm-wgsl-keccak-smoke PRIVATE cxx_std_20)
+        target_link_libraries(cevm-wgsl-keccak-smoke PRIVATE evm-wgpu)
+        target_include_directories(cevm-wgsl-keccak-smoke PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME cevm-wgsl-keccak-smoke COMMAND cevm-wgsl-keccak-smoke)
+    endif()
 endif()
 
 # Block execution benchmark
@@ -313,6 +485,34 @@ if(CEVM_CUDA AND LUXCPP_GPU_FOUND)
         gpu/precompiles/ecrecover_cuda.cpp
         gpu/precompiles/bls12_381_cuda.cpp
     )
+    # CUDA wrappers for the historically CPU-only precompiles. Each is its
+    # own translation unit gated behind a weak installer symbol in
+    # precompile_dispatch.cpp, so adding/removing one is a no-op for the
+    # other wrappers and for the Metal/CPU-only builds. `if(EXISTS ...)`
+    # keeps the configure clean while parallel agents land each wrapper
+    # independently — but warns loud enough that nothing silently disappears.
+    # CUDA wrapper list. The discriminator for adding a precompile here:
+    # does the precompile do enough compute per call to amortize the
+    # ~50-200us GPU dispatch overhead?
+    #
+    #   YES — large modular exp (RSA-sized), BN256 pairing, BLS12-381
+    #         pairing/MSM, KZG verify.
+    #   NO  — single-call hashes (SHA256 / RIPEMD160 / BLAKE2F): CPU wins.
+    #         ECADD / ECMUL: 150-6000 gas is too cheap.
+    #
+    # SHA256 was wrapped, reviewed by red, found to be 500-1500x slower
+    # than CPU for typical EVM workload — reverted. Keep the lesson:
+    # only add a wrapper if the per-call work justifies it.
+    foreach(_cuda_wrapper
+        modexp_cuda.cpp
+        bn256_cuda.cpp)
+        set(_path "${CMAKE_CURRENT_SOURCE_DIR}/gpu/precompiles/${_cuda_wrapper}")
+        if(EXISTS "${_path}")
+            target_sources(evm-precompiles PRIVATE "${_path}")
+        else()
+            message(STATUS "evm-precompiles: ${_cuda_wrapper} not present, skipping (CPU stays bound for that precompile)")
+        endif()
+    endforeach()
     target_compile_definitions(evm-precompiles PUBLIC EVM_CUDA)
 endif()
 
@@ -328,6 +528,36 @@ if(GTest_FOUND)
     target_link_libraries(evm-precompile-test PRIVATE
         evm-precompiles GTest::gtest GTest::gtest_main evmc::evmc
     )
+endif()
+
+# CUDA wrapper unit tests. Each `*_cuda_test.cpp` lives next to its wrapper
+# under gpu/precompiles/ (kernel + wrapper + test colocated). Each is a
+# standalone GTest executable so a failing kernel can be isolated without
+# pulling the full dispatch surface. Gated on CEVM_CUDA + LUXCPP_GPU_FOUND
+# + GTest so the Metal/CPU-only builds don't try to configure them.
+# Registered with ctest under the `evm-precompile-<name>_cuda_test` name
+# (the `evm-precompile-test` block above stays orthogonal).
+if(CEVM_CUDA AND LUXCPP_GPU_FOUND AND GTest_FOUND)
+    foreach(_cuda_test
+        ecrecover_cuda_test.cpp
+        modexp_cuda_test.cpp
+        bn256_cuda_test.cpp
+        bls12_381_cuda_test.cpp)
+        set(_test_path "${CMAKE_CURRENT_SOURCE_DIR}/gpu/precompiles/${_cuda_test}")
+        if(EXISTS "${_test_path}")
+            string(REPLACE ".cpp" "" _test_name "${_cuda_test}")
+            set(_test_target "evm-precompile-${_test_name}")
+            add_executable(${_test_target} "${_test_path}")
+            target_compile_features(${_test_target} PRIVATE cxx_std_20)
+            target_include_directories(${_test_target} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR} ${include_dir}
+            )
+            target_link_libraries(${_test_target} PRIVATE
+                evm-precompiles GTest::gtest GTest::gtest_main evmc::evmc
+            )
+            add_test(NAME ${_test_target} COMMAND ${_test_target})
+        endif()
+    endforeach()
 endif()
 
 # 4-way parity test: drives every parity vector through CPU_Sequential,
@@ -462,7 +692,11 @@ if(GTest_FOUND)
     )
     target_compile_features(cpu-interpreter-spec-test PRIVATE cxx_std_20)
     target_include_directories(cpu-interpreter-spec-test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR} ${include_dir}
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        # `..` = cevm/lib/. Lets evm_kernel_host.hpp resolve
+        # <cevm_precompiles/keccak.hpp> via lib/cevm_precompiles/keccak.hpp.
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${include_dir}
     )
     target_link_libraries(cpu-interpreter-spec-test PRIVATE
         evm-kernel evm evmc::evmc GTest::gtest GTest::gtest_main
@@ -492,10 +726,17 @@ add_executable(evm-bench-kernel gpu/kernel/bench_kernel.cpp)
 target_compile_features(evm-bench-kernel PRIVATE cxx_std_20)
 target_link_libraries(evm-bench-kernel PRIVATE evm-kernel)
 
-# Metal kernel host (macOS only)
+# Metal kernel host (macOS only). Also pulls in the QuasarGPUEngine Metal
+# substrate (quasar_gpu_engine.mm) and its CPU reference companion
+# (quasar_cpu_reference.cpp). The .mm file defines QuasarGPUEngine::create()
+# directly (line 885) — quasar_gpu_runtime.cpp is intentionally NOT linked
+# here because it would duplicate that symbol. Every Quasar test target
+# that links evm-kernel-metal therefore gets a complete engine for free.
 if(APPLE)
     add_library(evm-kernel-metal STATIC
         gpu/kernel/evm_kernel_host.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_gpu_engine.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_cpu_reference.cpp
     )
     target_include_directories(evm-kernel-metal PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../>
@@ -971,18 +1212,30 @@ target_link_libraries(evm-bench-state PRIVATE evm-state evm evmc::evmc)
 hunter_add_package(nlohmann_json)
 find_package(nlohmann_json CONFIG REQUIRED)
 
-add_executable(cevm
+# Library alias: tests and EVMC tools link to `cevm` expecting the EVM
+# library. Historically `cevm` was the library target (a rename of upstream
+# `evmone`); the library was later renamed `evm` to disambiguate from the
+# plugin binary which is now `cevm-bin`. The alias preserves backward
+# compatibility for `target_link_libraries(... cevm ...)` callers and
+# `$<TARGET_FILE:cevm>` resolves to the shared library when
+# BUILD_SHARED_LIBS=ON (the EVMC VM plugin layout).
+add_library(cevm ALIAS evm)
+
+add_executable(cevm-bin
     ${CMAKE_CURRENT_SOURCE_DIR}/../../bin/cevm/main.cpp
 )
-target_compile_features(cevm PRIVATE cxx_std_20)
-target_link_libraries(cevm PRIVATE
+# Output name stays `cevm` so the deployed binary path is unchanged. The
+# split is purely CMake-side; CI / packaging see the same `cevm` executable.
+set_target_properties(cevm-bin PROPERTIES OUTPUT_NAME cevm)
+target_compile_features(cevm-bin PRIVATE cxx_std_20)
+target_link_libraries(cevm-bin PRIVATE
     evm-state evm-gpu evm evmc::evmc intx::intx nlohmann_json::nlohmann_json
     lux::zap-core
 )
 if(LUXCPP_GPU_FOUND)
-    target_link_libraries(cevm PRIVATE luxgpu_core_static)
+    target_link_libraries(cevm-bin PRIVATE luxgpu_core_static)
 endif()
-target_include_directories(cevm PRIVATE
+target_include_directories(cevm-bin PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${include_dir}>
 )
