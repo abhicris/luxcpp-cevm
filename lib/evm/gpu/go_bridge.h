@@ -60,17 +60,10 @@ typedef struct {
     uint8_t  has_to;
 } CGpuTx;
 
-typedef struct {
-    uint64_t* gas_used;
-    uint32_t  num_txs;
-    uint64_t  total_gas;
-    double    exec_time_ms;
-    uint32_t  conflicts;
-    uint32_t  re_executions;
-    int       ok;
-} CGpuBlockResult;
-
-// V2 result — exposes per-tx status and post-execution state root.
+// CGpuBlockResultV2 — the canonical result wire shape. The smaller V1
+// shape (CGpuBlockResult) was removed when gpu_execute_block / _v2 / _v3
+// were deleted; the Go-side ExecuteBlockV1 shim downcasts from this V2
+// shape into its narrower test-compat struct.
 typedef struct {
     uint8_t   state_root[32];   // post-execution state root (Keccak-256)
     uint64_t* gas_used;          // per-tx, length=num_txs
@@ -102,41 +95,7 @@ typedef struct {
     uint32_t num_blob_hashes;
 } CBlockContext;
 
-// Original block execution (kept for ABI stability).
-CGpuBlockResult gpu_execute_block(
-    const CGpuTx* txs,
-    uint32_t      num_txs,
-    uint8_t       backend
-);
-
-// Extended block execution: returns state root + per-tx status.
-// num_threads=0 selects hardware concurrency for CPU_PARALLEL.
-// revision is an evmc_revision value (e.g. EVM_GPU_REV_CANCUN). It governs
-// the cevm fallback path; kernel CPU/GPU paths implement Cancun
-// unconditionally and ignore this field. Pass EVM_GPU_REV_DEFAULT for the
-// production default (Cancun).
-CGpuBlockResultV2 gpu_execute_block_v2(
-    const CGpuTx* txs,
-    uint32_t      num_txs,
-    uint8_t       backend,
-    uint32_t      num_threads,
-    uint8_t       revision
-);
-
-// V3 block execution: V2 + block context (CHAINID, TIMESTAMP, NUMBER,
-// BASEFEE, COINBASE, etc.). Pass NULL for `block_ctx` to get V2 semantics
-// (zero-initialised context). The result struct is the same V2 shape; the
-// abi_version field reports the loaded library's EVM_GPU_ABI_VERSION (5+).
-CGpuBlockResultV2 gpu_execute_block_v3(
-    const CGpuTx*         txs,
-    uint32_t              num_txs,
-    uint8_t               backend,
-    uint32_t              num_threads,
-    uint8_t               revision,
-    const CBlockContext*  block_ctx
-);
-
-// State snapshot account entry for V4. Layout matches the dispatch-layer
+// State snapshot account entry. Layout matches the dispatch-layer
 // StateAccount byte-for-byte. `code_off`/`code_size` index into the flat
 // `code_blob` argument of gpu_execute_block_v4. `code_size == 0` means EOA
 // (no contract code). `balance` is little-endian limbs, w[0] = low 64 bits.
@@ -150,13 +109,20 @@ typedef struct {
     uint8_t  storage_root[32];
 } CGpuStateAccount;
 
-// V4 block execution: V3 + caller-supplied state snapshot. The dispatcher
-// hands the snapshot to the kernel host via set_state_snapshot before
-// dispatch so the GPU CALL/CREATE path can resolve target nonces, balances,
-// and code without falling back to a host trampoline. Pass `accounts==NULL`
-// or `n_accounts==0` for V3 semantics (kernel returns CallNotSupported on
-// CALL/CREATE; dispatcher falls back to cevm CPU). `code_blob` may be NULL
-// when every account is EOA. The result struct is the same V2 shape.
+// gpu_execute_block_v4 — the canonical block-execution entry.
+//
+//   num_threads=0 selects hardware concurrency for CPU_PARALLEL.
+//   revision is an evmc_revision value (use EVM_GPU_REV_DEFAULT for Cancun).
+//   block_ctx==NULL → zero-initialised block context.
+//   accounts==NULL or n_accounts==0 → no state snapshot (CALL/CREATE returns
+//     CallNotSupported; caller falls back to cevm CPU per its own policy).
+//   code_blob may be NULL when every account is EOA.
+//
+// Result struct: CGpuBlockResultV2 (state_root + per-tx gas + per-tx status).
+//
+// The prior gpu_execute_block / _v2 / _v3 entries were thin wrappers around
+// this same C++ dispatch. They've been removed; Go-side test-compat shims
+// (ExecuteBlockV1 / V2 / V3) all call this entry with appropriate defaults.
 CGpuBlockResultV2 gpu_execute_block_v4(
     const CGpuTx*           txs,
     uint32_t                num_txs,
@@ -170,7 +136,6 @@ CGpuBlockResultV2 gpu_execute_block_v4(
     uint32_t                code_blob_size
 );
 
-void gpu_free_result(CGpuBlockResult* result);
 void gpu_free_result_v2(CGpuBlockResultV2* result);
 
 uint8_t gpu_auto_detect_backend(void);

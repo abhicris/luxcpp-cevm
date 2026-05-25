@@ -11,62 +11,8 @@
 
 extern "C" {
 
-CGpuBlockResult gpu_execute_block(
-    const CGpuTx* txs,
-    uint32_t      num_txs,
-    uint8_t       backend
-) {
-    CGpuBlockResult cresult;
-    std::memset(&cresult, 0, sizeof(cresult));
-
-    std::vector<evm::gpu::Transaction> evm_txs;
-    evm_txs.reserve(num_txs);
-    for (uint32_t i = 0; i < num_txs; ++i) {
-        evm::gpu::Transaction etx;
-        etx.from.assign(txs[i].from, txs[i].from + 20);
-        if (txs[i].has_to) {
-            etx.to.assign(txs[i].to, txs[i].to + 20);
-        }
-        if (txs[i].data != nullptr && txs[i].data_len > 0) {
-            etx.data.assign(txs[i].data, txs[i].data + txs[i].data_len);
-        }
-        if (txs[i].code != nullptr && txs[i].code_len > 0) {
-            etx.code.assign(txs[i].code, txs[i].code + txs[i].code_len);
-        }
-        etx.gas_limit = txs[i].gas_limit;
-        etx.value     = txs[i].value;
-        etx.nonce     = txs[i].nonce;
-        etx.gas_price = txs[i].gas_price;
-        evm_txs.push_back(std::move(etx));
-    }
-
-    evm::gpu::Config config;
-    config.backend = static_cast<evm::gpu::Backend>(backend);
-    config.enable_state_trie_gpu = true;
-
-    evm::gpu::BlockResult result = evm::gpu::execute_block(config, evm_txs, nullptr);
-
-    cresult.num_txs       = num_txs;
-    cresult.total_gas     = result.total_gas;
-    cresult.exec_time_ms  = result.execution_time_ms;
-    cresult.conflicts     = result.conflicts;
-    cresult.re_executions = result.re_executions;
-    cresult.ok            = 1;
-
-    cresult.gas_used = static_cast<uint64_t*>(std::malloc(num_txs * sizeof(uint64_t)));
-    if (cresult.gas_used == nullptr) {
-        cresult.ok = 0;
-        return cresult;
-    }
-    for (uint32_t i = 0; i < num_txs && i < result.gas_used.size(); ++i) {
-        cresult.gas_used[i] = result.gas_used[i];
-    }
-
-    return cresult;
-}
-
-// Convert a flat C tx batch into the C++ Transaction vector. Shared by V1, V2,
-// and V3 entry points so input handling stays identical across ABI versions.
+// Convert a flat C tx batch into the C++ Transaction vector. Single
+// canonical input-handling path now that V1/V2/V3 entries are gone.
 static std::vector<evm::gpu::Transaction>
 collect_txs(const CGpuTx* txs, uint32_t num_txs)
 {
@@ -151,66 +97,6 @@ static void pack_v2_result(const evm::gpu::BlockResult& result,
     }
 }
 
-CGpuBlockResultV2 gpu_execute_block_v2(
-    const CGpuTx* txs,
-    uint32_t      num_txs,
-    uint8_t       backend,
-    uint32_t      num_threads,
-    uint8_t       revision
-) {
-    CGpuBlockResultV2 cresult;
-    std::memset(&cresult, 0, sizeof(cresult));
-    cresult.abi_version = EVM_GPU_ABI_VERSION;
-
-    auto evm_txs = collect_txs(txs, num_txs);
-
-    evm::gpu::Config config;
-    config.backend = static_cast<evm::gpu::Backend>(backend);
-    config.num_threads = num_threads;
-    config.enable_state_trie_gpu = true;
-    config.revision = static_cast<evmc_revision>(revision);
-    // V2 callers don't supply BlockContext — leave it zero-initialised.
-
-    evm::gpu::BlockResult result = evm::gpu::execute_block(config, evm_txs, nullptr);
-    pack_v2_result(result, num_txs, /*surface_kernel_status=*/false, cresult);
-    return cresult;
-}
-
-CGpuBlockResultV2 gpu_execute_block_v3(
-    const CGpuTx*         txs,
-    uint32_t              num_txs,
-    uint8_t               backend,
-    uint32_t              num_threads,
-    uint8_t               revision,
-    const CBlockContext*  block_ctx
-) {
-    CGpuBlockResultV2 cresult;
-    std::memset(&cresult, 0, sizeof(cresult));
-    cresult.abi_version = EVM_GPU_ABI_VERSION;
-
-    auto evm_txs = collect_txs(txs, num_txs);
-
-    evm::gpu::Config config;
-    config.backend = static_cast<evm::gpu::Backend>(backend);
-    config.num_threads = num_threads;
-    config.enable_state_trie_gpu = true;
-    config.revision = static_cast<evmc_revision>(revision);
-
-    if (block_ctx != nullptr) {
-        // Wire format is layout-compatible: dispatcher BlockContext is the
-        // exact same byte sequence as CBlockContext. Copy through memcpy
-        // rather than field-by-field so the layout stays in lockstep with
-        // any future addition that lands on both sides at once.
-        static_assert(sizeof(evm::gpu::BlockContext) == sizeof(CBlockContext),
-            "evm::gpu::BlockContext and CBlockContext must stay layout-compatible");
-        std::memcpy(&config.block_context, block_ctx, sizeof(CBlockContext));
-    }
-
-    evm::gpu::BlockResult result = evm::gpu::execute_block(config, evm_txs, nullptr);
-    pack_v2_result(result, num_txs, /*surface_kernel_status=*/true, cresult);
-    return cresult;
-}
-
 CGpuBlockResultV2 gpu_execute_block_v4(
     const CGpuTx*           txs,
     uint32_t                num_txs,
@@ -267,14 +153,6 @@ CGpuBlockResultV2 gpu_execute_block_v4(
     evm::gpu::BlockResult result = evm::gpu::execute_block(config, evm_txs, nullptr);
     pack_v2_result(result, num_txs, /*surface_kernel_status=*/true, cresult);
     return cresult;
-}
-
-void gpu_free_result(CGpuBlockResult* result) {
-    if (result == nullptr) return;
-    if (result->gas_used != nullptr) {
-        std::free(result->gas_used);
-        result->gas_used = nullptr;
-    }
 }
 
 void gpu_free_result_v2(CGpuBlockResultV2* result) {
