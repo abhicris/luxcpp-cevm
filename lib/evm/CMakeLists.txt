@@ -466,9 +466,28 @@ else()
     endif()
 endif()
 
+# Unified GPU wrappers. Each one is platform-agnostic — at install time
+# it probes the best available backend (Metal on M4 Max, CUDA on DGX
+# Spark, WebGPU/Vulkan on AMD Ryzen) via LUX_BACKEND_AUTO and dispatches
+# through <lux/gpu.h>. Single source of truth per precompile across all
+# three GPU backends. CPU baseline remains the consensus reference.
+if(LUXCPP_GPU_FOUND)
+    target_sources(evm-precompiles PRIVATE
+        gpu/precompiles/ecrecover_gpu.cpp        # 0x01 ECRECOVER
+        gpu/precompiles/modexp_gpu.cpp           # 0x05 MODEXP
+        gpu/precompiles/bn256_gpu.cpp            # 0x08 BN256_PAIRING
+        gpu/precompiles/gpu_probe.hpp
+    )
+endif()
+
+# Per-backend wrappers for precompiles whose lux/gpu.h surfaces aren't
+# unified yet. Follow-up work folds these into <name>_gpu.cpp wrappers
+# as their lux/gpu.h bindings land:
+#   * 0x0a POINT_EVAL    — needs lux_kzg_verify routed through cevm.
+#   * 0x0b..0x11 BLS12   — Metal wrapper real, CUDA wrapper stub.
+#   * 0x100 DEX_MATCH    — CLOB kernel in luxcpp/dex, needs lux/gpu.h binding.
 if(APPLE AND LUXCPP_GPU_FOUND)
     target_sources(evm-precompiles PRIVATE
-        gpu/precompiles/ecrecover_metal.mm
         gpu/precompiles/bls12_381_metal.mm
         gpu/precompiles/point_eval_metal.mm
     )
@@ -482,37 +501,8 @@ if(APPLE AND LUXCPP_GPU_FOUND)
 endif()
 if(CEVM_CUDA AND LUXCPP_GPU_FOUND)
     target_sources(evm-precompiles PRIVATE
-        gpu/precompiles/ecrecover_cuda.cpp
-        gpu/precompiles/bls12_381_cuda.cpp
+        gpu/precompiles/bls12_381_cuda.cpp        # 0x0a..0x11 BLS12-381 (stub)
     )
-    # CUDA wrappers for the historically CPU-only precompiles. Each is its
-    # own translation unit gated behind a weak installer symbol in
-    # precompile_dispatch.cpp, so adding/removing one is a no-op for the
-    # other wrappers and for the Metal/CPU-only builds. `if(EXISTS ...)`
-    # keeps the configure clean while parallel agents land each wrapper
-    # independently — but warns loud enough that nothing silently disappears.
-    # CUDA wrapper list. The discriminator for adding a precompile here:
-    # does the precompile do enough compute per call to amortize the
-    # ~50-200us GPU dispatch overhead?
-    #
-    #   YES — large modular exp (RSA-sized), BN256 pairing, BLS12-381
-    #         pairing/MSM, KZG verify.
-    #   NO  — single-call hashes (SHA256 / RIPEMD160 / BLAKE2F): CPU wins.
-    #         ECADD / ECMUL: 150-6000 gas is too cheap.
-    #
-    # SHA256 was wrapped, reviewed by red, found to be 500-1500x slower
-    # than CPU for typical EVM workload — reverted. Keep the lesson:
-    # only add a wrapper if the per-call work justifies it.
-    foreach(_cuda_wrapper
-        modexp_cuda.cpp
-        bn256_cuda.cpp)
-        set(_path "${CMAKE_CURRENT_SOURCE_DIR}/gpu/precompiles/${_cuda_wrapper}")
-        if(EXISTS "${_path}")
-            target_sources(evm-precompiles PRIVATE "${_path}")
-        else()
-            message(STATUS "evm-precompiles: ${_cuda_wrapper} not present, skipping (CPU stays bound for that precompile)")
-        endif()
-    endforeach()
     target_compile_definitions(evm-precompiles PUBLIC EVM_CUDA)
 endif()
 

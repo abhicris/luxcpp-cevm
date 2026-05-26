@@ -1,23 +1,20 @@
 // Copyright (C) 2026, Lux Partners Limited. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// GPU-aware MODEXP precompile (0x05) wrapper.
+// GPU-aware MODEXP precompile (0x05) — one wrapper, three platforms.
 //
-// Dispatches through lux_modexp() in <lux/gpu.h>, which routes to the
-// backend's op_modexp vtbl slot if specialized — otherwise falls back
-// to the canonical CPU c-abi (luxcpp/crypto/modexp). Either way the
-// result is byte-equal to modexp_cpu(), so this wrapper is consensus-
-// safe even when no GPU specialization exists.
+// Dispatches through lux_modexp in <lux/gpu.h> (ABI v6). The lux-gpu
+// vtbl routes to op_modexp on the bound backend if specialised, else
+// falls back to the canonical CPU c-abi (luxcpp/crypto/modexp). Output
+// is byte-equal to modexp_cpu either way, so this wrapper is consensus-
+// safe across Metal / CUDA / WebGPU / CPU.
 //
-// Why MODEXP wins on GPU (when specialized): large mod_len (≥ 1024
-// bits) makes the Karatsuba × Montgomery inner loop the dominant cost.
-// At that scale the per-call ~50–200 µs kernel-launch overhead is
-// amortized many times over. Small mod_len calls (RSA-256 / RSA-512
-// territory) stay CPU even when the vtbl is specialized — the GPU
-// plugin's threshold check inside op_modexp handles that.
+// Replaces modexp_cuda.cpp — same gas accounting, same EIP-198 / 2565
+// formula, single source of truth.
 
-#include "precompile_dispatch.hpp"
+#include "gpu_probe.hpp"
 #include "internal.hpp"
+#include "precompile_dispatch.hpp"
 #include <lux/gpu.h>
 
 #include <algorithm>
@@ -35,45 +32,36 @@ extern "C" void evm_precompile_set_impl(
     void* dispatcher, uint16_t address, Result (*fn)(std::span<const uint8_t>, uint64_t),
     int backend_id) noexcept;
 
-// CPU baseline (defined in modexp_cpu.cpp). Used as the final fallback
-// when GPU init fails.
 Result modexp_cpu(std::span<const uint8_t>, uint64_t);
 
 namespace
 {
-LuxGPU* gpu_cuda()
+LuxGPU* gpu_handle()
 {
     static LuxGPU* g = []() -> LuxGPU* {
-        return lux_gpu_create_with_backend(LUX_BACKEND_CUDA);
+        return lux_gpu_create_with_backend(LUX_BACKEND_AUTO);
     }();
     return g;
 }
 
-// EIP-198 / EIP-2565 gas helpers — identical to modexp_cpu.cpp so the
-// wrapper charges the same gas regardless of which backend executed.
 struct Header { uint64_t base_len; uint64_t exp_len; uint64_t mod_len; };
 
 std::optional<Header> parse_header(std::span<const uint8_t> input)
 {
+    // EIP-198: first 96 bytes are base_len | exp_len | mod_len, each
+    // a big-endian uint256. Reject if any upper 24 bytes are non-zero
+    // (length > 2^64 would overflow gas calc).
     uint8_t buf[96]{};
     std::memcpy(buf, input.data(), std::min<size_t>(input.size(), sizeof(buf)));
-    const uint64_t b = static_cast<uint64_t>(buf[24]) << 56 | static_cast<uint64_t>(buf[25]) << 48 |
-                       static_cast<uint64_t>(buf[26]) << 40 | static_cast<uint64_t>(buf[27]) << 32 |
-                       static_cast<uint64_t>(buf[28]) << 24 | static_cast<uint64_t>(buf[29]) << 16 |
-                       static_cast<uint64_t>(buf[30]) <<  8 | static_cast<uint64_t>(buf[31]);
-    const uint64_t e = static_cast<uint64_t>(buf[56]) << 56 | static_cast<uint64_t>(buf[57]) << 48 |
-                       static_cast<uint64_t>(buf[58]) << 40 | static_cast<uint64_t>(buf[59]) << 32 |
-                       static_cast<uint64_t>(buf[60]) << 24 | static_cast<uint64_t>(buf[61]) << 16 |
-                       static_cast<uint64_t>(buf[62]) <<  8 | static_cast<uint64_t>(buf[63]);
-    const uint64_t m = static_cast<uint64_t>(buf[88]) << 56 | static_cast<uint64_t>(buf[89]) << 48 |
-                       static_cast<uint64_t>(buf[90]) << 40 | static_cast<uint64_t>(buf[91]) << 32 |
-                       static_cast<uint64_t>(buf[92]) << 24 | static_cast<uint64_t>(buf[93]) << 16 |
-                       static_cast<uint64_t>(buf[94]) <<  8 | static_cast<uint64_t>(buf[95]);
-    // Reject if any of the first 24 bytes of any length is non-zero
-    // (length > 2^64 — gas would overflow).
     for (size_t i = 0; i < 24; ++i)
         if (buf[i] || buf[i+32] || buf[i+64]) return std::nullopt;
-    return Header{b, e, m};
+    auto read_be64 = [&](size_t off) {
+        uint64_t v = 0;
+        for (size_t i = 0; i < 8; ++i)
+            v = (v << 8) | buf[off + i];
+        return v;
+    };
+    return Header{read_be64(24), read_be64(56), read_be64(88)};
 }
 
 uint64_t adjusted_exp_len(
@@ -99,7 +87,7 @@ uint64_t adjusted_exp_len(
     return std::max<uint64_t>(8 * tail_len + head_bits, 1);
 }
 
-Result modexp_cuda(std::span<const uint8_t> input, uint64_t gas_limit)
+Result modexp_gpu(std::span<const uint8_t> input, uint64_t gas_limit)
 {
     using namespace detail;
     const auto h = parse_header(input);
@@ -111,14 +99,11 @@ Result modexp_cuda(std::span<const uint8_t> input, uint64_t gas_limit)
     const uint64_t adj = adjusted_exp_len(input, h->base_len, h->exp_len);
     uint64_t gas = (complexity * adj) / 3;
     if (gas < 200) gas = 200;
-
     if (gas_limit < gas) return make_oog();
 
     std::vector<uint8_t> out(static_cast<size_t>(h->mod_len), 0);
     if (h->mod_len == 0) return make_ok(gas, std::move(out));
 
-    // Extract base/exp/mod segments from input — same offsets as
-    // modexp_cpu.cpp.
     const size_t header = 96;
     std::vector<uint8_t> base(static_cast<size_t>(h->base_len), 0);
     std::vector<uint8_t> exp(static_cast<size_t>(h->exp_len), 0);
@@ -132,12 +117,11 @@ Result modexp_cuda(std::span<const uint8_t> input, uint64_t gas_limit)
     copy_seg(header + h->base_len, exp);
     copy_seg(header + h->base_len + h->exp_len, mod);
 
-    // EIP-198: zero modulus → zero output.
     if (std::all_of(mod.begin(), mod.end(), [](uint8_t b) { return b == 0; }))
         return make_ok(gas, std::move(out));
 
-    LuxGPU* gpu = gpu_cuda();
-    if (!gpu) return modexp_cpu(input, gas_limit);   // CUDA init failed.
+    LuxGPU* gpu = gpu_handle();
+    if (!gpu) return modexp_cpu(input, gas_limit);
 
     const LuxError err = lux_modexp(
         gpu,
@@ -145,27 +129,17 @@ Result modexp_cuda(std::span<const uint8_t> input, uint64_t gas_limit)
         exp.empty()  ? nullptr : exp.data(),  exp.size(),
         mod.data(), mod.size(),
         out.data());
-    if (err != LUX_OK)
-        return modexp_cpu(input, gas_limit);          // GPU op failed → CPU.
+    if (err != LUX_OK) return modexp_cpu(input, gas_limit);
     return make_ok(gas, std::move(out));
 }
 
 }  // namespace
 }  // namespace evm::gpu::precompile
 
-extern "C" void evm_precompile_install_modexp_cuda(void* dispatcher)
+extern "C" void evm_precompile_install_modexp_gpu(void* dispatcher)
 {
     using namespace evm::gpu::precompile;
-
-    // Probe: only override CPU if CUDA backend init succeeds. The
-    // backend may or may not specialize op_modexp — the dispatcher
-    // through lux_modexp will fall back to CPU c-abi in either case,
-    // but binding only when CUDA exists keeps Backend::Cuda telemetry
-    // honest.
-    LuxGPU* g = lux_gpu_create_with_backend(LUX_BACKEND_CUDA);
-    if (!g) return;
-    lux_gpu_destroy(g);
-
-    // Backend::Cuda == 3.
-    evm_precompile_set_impl(dispatcher, 0x05, &modexp_cuda, 3);
+    const Backend tag = probe_gpu_backend();
+    if (tag == Backend::None || tag == Backend::Cpu) return;
+    evm_precompile_set_impl(dispatcher, 0x05, &modexp_gpu, static_cast<int>(tag));
 }

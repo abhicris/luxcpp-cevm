@@ -75,13 +75,16 @@ struct Result
     std::vector<uint8_t> output;///< output bytes (sized exactly).
 };
 
-/// Backend identifier for diagnostics.
+/// Backend identifier for diagnostics. Values intentionally match the
+/// LuxBackend enum in <lux/gpu.h> so a wrapper can pass the lux value
+/// through to `evm_precompile_set_impl(...)` without translation.
 enum class Backend : uint8_t
 {
-    None = 0,  ///< no implementation registered (precompile not handled).
-    Cpu  = 1,  ///< CPU implementation (cevm).
-    Metal= 2,  ///< Apple Metal GPU.
-    Cuda = 3,  ///< NVIDIA CUDA GPU.
+    None   = 0,  ///< no implementation registered (precompile not handled).
+    Cpu    = 1,  ///< CPU implementation (cevm).
+    Metal  = 2,  ///< Apple Metal GPU.
+    Cuda   = 3,  ///< NVIDIA CUDA GPU.
+    WebGpu = 4,  ///< WebGPU (Dawn / wgpu-native) — Vulkan / D3D12 / Metal.
 };
 
 const char* backend_name(Backend b) noexcept;

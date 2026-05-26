@@ -14,10 +14,11 @@ const char* backend_name(Backend b) noexcept
 {
     switch (b)
     {
-    case Backend::None:  return "none";
-    case Backend::Cpu:   return "cpu";
-    case Backend::Metal: return "metal";
-    case Backend::Cuda:  return "cuda";
+    case Backend::None:   return "none";
+    case Backend::Cpu:    return "cpu";
+    case Backend::Metal:  return "metal";
+    case Backend::Cuda:   return "cuda";
+    case Backend::WebGpu: return "wgpu";
     }
     return "unknown";
 }
@@ -101,54 +102,69 @@ private:
 
 namespace
 {
-// Weak references — resolved if the corresponding GPU object is linked in.
-extern "C" __attribute__((weak)) void evm_precompile_install_metal(void* dispatcher);
-extern "C" __attribute__((weak)) void evm_precompile_install_cuda(void* dispatcher);
-extern "C" __attribute__((weak)) void evm_precompile_install_wgpu(void* dispatcher);
+// Unified GPU installers — one per precompile, platform-agnostic.
+// Each *_gpu installer probes lux-gpu's best available backend (Metal
+// on M4 Max, CUDA on DGX Spark, WebGPU/Vulkan on AMD Ryzen) via
+// LUX_BACKEND_AUTO and binds the precompile to a single dispatch
+// function that routes through <lux/gpu.h>. The wrapper falls back
+// to the CPU baseline when the backend rejects an edge case or no
+// GPU is available — output is byte-equal to the CPU baseline in
+// every case, so this is consensus-safe across all platforms.
+//
+// Why unified: prior to this, every precompile carried 2-3 wrappers
+// (ecrecover_metal.mm + ecrecover_cuda.cpp + would-be ecrecover_wgpu.cpp)
+// that duplicated the input parsing, gas accounting, and fallback
+// logic. One file per precompile per platform doesn't scale to 3
+// platforms × N precompiles. The lux/gpu.h C API already abstracts
+// the backend choice — wrappers should consume that, not duplicate
+// the platform plumbing above it.
+extern "C" __attribute__((weak)) void evm_precompile_install_ecrecover_gpu(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_modexp_gpu(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_bn256_gpu(void* dispatcher);
+
+// Precompiles that still use per-backend wrappers because the lux/gpu.h
+// surface for them isn't unified yet:
+//   * BLS12-381 G1/G2/MSM/pairing — Metal wrapper (real) + CUDA stub.
+//   * POINT_EVAL (KZG) — Metal wrapper only; needs lux_kzg_verify
+//     plumbing through cevm.
+//   * DEX_MATCH — Metal wrapper only; CLOB matching kernel lives in
+//     luxcpp/dex/gpu, no lux/gpu.h binding yet.
+// All three will collapse into *_gpu wrappers in a follow-up commit
+// once their lux/gpu.h surfaces land.
 extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_metal(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_cuda(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_point_eval_metal(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_dex_match_metal(void* dispatcher);
-// CUDA wrappers for the precompiles where GPU dispatch beats CPU on the
-// per-call workload. SHA256 / RIPEMD160 / BLAKE2F were considered and
-// dropped — single-call hash precompiles with small inputs are
-// dispatch-overhead bound, CPU wins. ECADD / ECMUL similarly too cheap.
-// What remains: large MODEXP, BN256 pairing. Same weak-symbol pattern
-// means a build without one of these wrappers still links.
-extern "C" __attribute__((weak)) void evm_precompile_install_modexp_cuda(void* dispatcher);
-extern "C" __attribute__((weak)) void evm_precompile_install_bn256_cuda(void* dispatcher);
 }  // namespace
 
 std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
 {
     auto d = std::make_unique<DispatcherImpl>();
 
+    // Unified GPU installers. Each one is platform-agnostic — they
+    // probe LUX_BACKEND_AUTO at install time and bind whichever
+    // backend lux-gpu picks (Metal/CUDA/WebGPU). No #ifdef gates.
+    if (evm_precompile_install_ecrecover_gpu)
+        evm_precompile_install_ecrecover_gpu(d.get());     // 0x01 ECRECOVER
+    if (evm_precompile_install_modexp_gpu)
+        evm_precompile_install_modexp_gpu(d.get());        // 0x05 MODEXP
+    if (evm_precompile_install_bn256_gpu)
+        evm_precompile_install_bn256_gpu(d.get());         // 0x08 BN256_PAIRING
+
+    // Per-backend wrappers for precompiles whose lux/gpu.h surface
+    // isn't unified yet. These bind only when their platform's GPU
+    // is present (Metal on Apple, CUDA on CUDA builds).
 #if defined(__APPLE__)
-    if (evm_precompile_install_metal)
-        evm_precompile_install_metal(d.get());
     if (evm_precompile_install_bls12_381_metal)
-        evm_precompile_install_bls12_381_metal(d.get());
+        evm_precompile_install_bls12_381_metal(d.get());   // 0x0b..0x11 BLS12-381 + KZG
     if (evm_precompile_install_point_eval_metal)
-        evm_precompile_install_point_eval_metal(d.get());
+        evm_precompile_install_point_eval_metal(d.get());  // 0x0a POINT_EVAL
     if (evm_precompile_install_dex_match_metal)
-        evm_precompile_install_dex_match_metal(d.get());
+        evm_precompile_install_dex_match_metal(d.get());   // 0x100 DEX_MATCH
 #endif
 #if defined(EVM_CUDA)
-    // Order matches precompile address (0x01..0x11). A wrapper that probes
-    // CUDA at install time and leaves CPU bound is fine — the dispatcher
-    // tracks the bound backend via set(), not via which installer ran.
-    if (evm_precompile_install_cuda)
-        evm_precompile_install_cuda(d.get());                  // 0x01 ECRECOVER
-    if (evm_precompile_install_modexp_cuda)
-        evm_precompile_install_modexp_cuda(d.get());           // 0x05 MODEXP (large mod_len)
-    if (evm_precompile_install_bn256_cuda)
-        evm_precompile_install_bn256_cuda(d.get());            // 0x06..0x08 BN256 (pairing)
     if (evm_precompile_install_bls12_381_cuda)
-        evm_precompile_install_bls12_381_cuda(d.get());        // 0x0a..0x11 BLS12-381 + KZG
-#endif
-#if defined(EVM_WGPU)
-    if (evm_precompile_install_wgpu)
-        evm_precompile_install_wgpu(d.get());
+        evm_precompile_install_bls12_381_cuda(d.get());    // 0x0a..0x11 BLS12-381 + KZG (stub)
 #endif
 
     return d;
