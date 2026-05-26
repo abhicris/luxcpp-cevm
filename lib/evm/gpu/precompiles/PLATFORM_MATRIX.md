@@ -28,7 +28,7 @@ The lux-gpu library handles backend selection: M4 Max → Metal, DGX Spark → C
 | `0x09` | BLAKE2F | — | — | — | — | per-call too cheap |
 | `0x0a` | POINT_EVAL | `point_eval_gpu.cpp` | ✓ | ✓ | ✓ | GPU-probe today; CPU-forward until EIP-4844 SRS lands in `<lux/gpu.h>` |
 | `0x0b..0x11` | BLS12-381 | `bls12_381_gpu.cpp` | ✓ | ✓ | ✓ | GPU-probe today; CPU-forward until EIP-2537 verifier lands in `<lux/gpu.h>` |
-| `0x100` | DEX_MATCH | `dex_match_metal.mm` | ✓ | — | — | Apple-only (lux::accel); folds into `dex_match_gpu.cpp` when `<lux/gpu.h>` gains CLOB API |
+| `0x100` | DEX_MATCH | `dex_match_gpu.cpp` | ✓ | ✓ | ✓ | GPU-probe today; Apple uses lux::accel CLOB session, non-Apple CPU-forwards until `lux_dex_match_clob` lands in `<lux/gpu.h>` |
 
 **Legend**
 - ✓ — wrapper binds this backend at install time (probe succeeded)
