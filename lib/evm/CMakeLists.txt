@@ -297,8 +297,12 @@ if(LUX_CEVM_ENABLE_WGSL)
             "static constexpr char kCevmWGSL_${_NAME}[] = R\"CEVMWGSL(\n${_CONTENT}\n)CEVMWGSL\";\n\n")
     endforeach()
 
+    # WGSL shader dispatch engine. The legacy precompile_dispatch_wgpu.cpp
+    # was deleted — its evm_precompile_install_wgpu installer was a no-op
+    # superseded by the per-precompile *_gpu.cpp wrappers in
+    # gpu/precompiles/, which probe wgpu at install time alongside Metal
+    # and CUDA via the unified gpu_probe helper.
     add_library(evm-wgpu STATIC
-        gpu/wgpu/precompile_dispatch_wgpu.cpp
         gpu/wgpu/wgpu_engine.cpp
         gpu/wgpu/wgpu_engine.hpp
     )
@@ -477,25 +481,27 @@ endif()
 if(LUXCPP_GPU_FOUND)
     target_sources(evm-precompiles PRIVATE
         gpu/precompiles/gpu_probe.hpp
+        gpu/precompiles/gpu_probe.cpp            # shared backend probe (isolates <lux/gpu.h>)
         gpu/precompiles/ecrecover_gpu.cpp        # 0x01 ECRECOVER
         gpu/precompiles/modexp_gpu.cpp           # 0x05 MODEXP
         gpu/precompiles/bn256_gpu.cpp            # 0x08 BN256_PAIRING
-        gpu/precompiles/point_eval_gpu.cpp       # 0x0a POINT_EVAL  (CPU forward until EIP-4844 SRS in lux/gpu.h)
-        gpu/precompiles/bls12_381_gpu.cpp        # 0x0b..0x11 BLS12 (CPU forward until EIP-2537 GPU verifier)
+        gpu/precompiles/point_eval_gpu.cpp       # 0x0a POINT_EVAL
+        gpu/precompiles/bls12_381_gpu.cpp        # 0x0b..0x11 BLS12-381
+        gpu/precompiles/dex_match_gpu.cpp        # 0x100 DEX_MATCH
     )
 endif()
 
-# Apple-only wrapper for the DEX CLOB matching precompile. Uses the
-# lux::accel library (separate from lux/gpu.h) which currently has a
-# Metal-only kernel. On non-Apple platforms 0x100 stays CPU until
-# lux/gpu.h gains a CLOB binding (then it folds into dex_match_gpu.cpp).
+# lux::accel: optional library that ships CLOB matching kernels for
+# 0x100. When linked, dex_match_gpu.cpp dispatches through it via the
+# LUXCPP_HAS_ACCEL compile flag. When absent, 0x100 uses dex_match_cpu.
+if(LUXCPP_GPU_FOUND AND LUXCPP_ACCEL_FOUND)
+    target_link_libraries(evm-precompiles PUBLIC lux::luxaccel)
+    target_compile_definitions(evm-precompiles PRIVATE LUXCPP_HAS_ACCEL)
+endif()
+
+# Apple framework links (Metal/Foundation). evm-precompiles transitively
+# depends on these via luxgpu_core_static's Metal plugin on macOS.
 if(APPLE AND LUXCPP_GPU_FOUND)
-    if(LUXCPP_ACCEL_FOUND)
-        target_sources(evm-precompiles PRIVATE
-            gpu/precompiles/dex_match_metal.mm
-        )
-        target_link_libraries(evm-precompiles PUBLIC lux::luxaccel)
-    endif()
     target_link_libraries(evm-precompiles PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 if(CEVM_CUDA AND LUXCPP_GPU_FOUND)

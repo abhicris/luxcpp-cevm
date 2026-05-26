@@ -124,11 +124,7 @@ extern "C" __attribute__((weak)) void evm_precompile_install_bn256_gpu(void* dis
 
 extern "C" __attribute__((weak)) void evm_precompile_install_point_eval_gpu(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_gpu(void* dispatcher);
-
-// Apple-only: DEX_MATCH uses lux::accel (separate from lux/gpu.h),
-// currently Metal-bound. Folds into dex_match_gpu once lux/gpu.h gains
-// a CLOB API.
-extern "C" __attribute__((weak)) void evm_precompile_install_dex_match_metal(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_dex_match_gpu(void* dispatcher);
 }  // namespace
 
 std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
@@ -148,6 +144,9 @@ std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
     // when their lux/gpu.h surfaces land):
     //   0x0a POINT_EVAL  → needs EIP-4844 KZG-SRS in lux/gpu.h
     //   0x0b..0x11 BLS12 → needs EIP-2537-compatible kernels in lux/gpu.h
+    //   0x100 DEX_MATCH  → CPU on platforms without lux::accel; tries
+    //                      lux::accel's CLOB session where linked (folds
+    //                      into lux_dex_match_clob when that API lands).
     if (evm_precompile_install_ecrecover_gpu)
         evm_precompile_install_ecrecover_gpu(d.get());
     if (evm_precompile_install_modexp_gpu)
@@ -158,12 +157,8 @@ std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
         evm_precompile_install_point_eval_gpu(d.get());
     if (evm_precompile_install_bls12_381_gpu)
         evm_precompile_install_bls12_381_gpu(d.get());
-
-    // Apple-only: lux::accel CLOB path.
-#if defined(__APPLE__)
-    if (evm_precompile_install_dex_match_metal)
-        evm_precompile_install_dex_match_metal(d.get());   // 0x100 DEX_MATCH
-#endif
+    if (evm_precompile_install_dex_match_gpu)
+        evm_precompile_install_dex_match_gpu(d.get());
 
     return d;
 }
