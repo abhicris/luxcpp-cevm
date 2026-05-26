@@ -471,26 +471,25 @@ endif()
 # Spark, WebGPU/Vulkan on AMD Ryzen) via LUX_BACKEND_AUTO and dispatches
 # through <lux/gpu.h>. Single source of truth per precompile across all
 # three GPU backends. CPU baseline remains the consensus reference.
+#
+# All wrappers compile on every platform; they conditionally bind only
+# when probe_gpu_backend() reports a real GPU substrate.
 if(LUXCPP_GPU_FOUND)
     target_sources(evm-precompiles PRIVATE
+        gpu/precompiles/gpu_probe.hpp
         gpu/precompiles/ecrecover_gpu.cpp        # 0x01 ECRECOVER
         gpu/precompiles/modexp_gpu.cpp           # 0x05 MODEXP
         gpu/precompiles/bn256_gpu.cpp            # 0x08 BN256_PAIRING
-        gpu/precompiles/gpu_probe.hpp
+        gpu/precompiles/point_eval_gpu.cpp       # 0x0a POINT_EVAL  (CPU forward until EIP-4844 SRS in lux/gpu.h)
+        gpu/precompiles/bls12_381_gpu.cpp        # 0x0b..0x11 BLS12 (CPU forward until EIP-2537 GPU verifier)
     )
 endif()
 
-# Per-backend wrappers for precompiles whose lux/gpu.h surfaces aren't
-# unified yet. Follow-up work folds these into <name>_gpu.cpp wrappers
-# as their lux/gpu.h bindings land:
-#   * 0x0a POINT_EVAL    — needs lux_kzg_verify routed through cevm.
-#   * 0x0b..0x11 BLS12   — Metal wrapper real, CUDA wrapper stub.
-#   * 0x100 DEX_MATCH    — CLOB kernel in luxcpp/dex, needs lux/gpu.h binding.
+# Apple-only wrapper for the DEX CLOB matching precompile. Uses the
+# lux::accel library (separate from lux/gpu.h) which currently has a
+# Metal-only kernel. On non-Apple platforms 0x100 stays CPU until
+# lux/gpu.h gains a CLOB binding (then it folds into dex_match_gpu.cpp).
 if(APPLE AND LUXCPP_GPU_FOUND)
-    target_sources(evm-precompiles PRIVATE
-        gpu/precompiles/bls12_381_metal.mm
-        gpu/precompiles/point_eval_metal.mm
-    )
     if(LUXCPP_ACCEL_FOUND)
         target_sources(evm-precompiles PRIVATE
             gpu/precompiles/dex_match_metal.mm
@@ -500,9 +499,6 @@ if(APPLE AND LUXCPP_GPU_FOUND)
     target_link_libraries(evm-precompiles PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 if(CEVM_CUDA AND LUXCPP_GPU_FOUND)
-    target_sources(evm-precompiles PRIVATE
-        gpu/precompiles/bls12_381_cuda.cpp        # 0x0a..0x11 BLS12-381 (stub)
-    )
     target_compile_definitions(evm-precompiles PUBLIC EVM_CUDA)
 endif()
 

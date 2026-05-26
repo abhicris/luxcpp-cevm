@@ -122,18 +122,12 @@ extern "C" __attribute__((weak)) void evm_precompile_install_ecrecover_gpu(void*
 extern "C" __attribute__((weak)) void evm_precompile_install_modexp_gpu(void* dispatcher);
 extern "C" __attribute__((weak)) void evm_precompile_install_bn256_gpu(void* dispatcher);
 
-// Precompiles that still use per-backend wrappers because the lux/gpu.h
-// surface for them isn't unified yet:
-//   * BLS12-381 G1/G2/MSM/pairing — Metal wrapper (real) + CUDA stub.
-//   * POINT_EVAL (KZG) — Metal wrapper only; needs lux_kzg_verify
-//     plumbing through cevm.
-//   * DEX_MATCH — Metal wrapper only; CLOB matching kernel lives in
-//     luxcpp/dex/gpu, no lux/gpu.h binding yet.
-// All three will collapse into *_gpu wrappers in a follow-up commit
-// once their lux/gpu.h surfaces land.
-extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_metal(void* dispatcher);
-extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_cuda(void* dispatcher);
-extern "C" __attribute__((weak)) void evm_precompile_install_point_eval_metal(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_point_eval_gpu(void* dispatcher);
+extern "C" __attribute__((weak)) void evm_precompile_install_bls12_381_gpu(void* dispatcher);
+
+// Apple-only: DEX_MATCH uses lux::accel (separate from lux/gpu.h),
+// currently Metal-bound. Folds into dex_match_gpu once lux/gpu.h gains
+// a CLOB API.
 extern "C" __attribute__((weak)) void evm_precompile_install_dex_match_metal(void* dispatcher);
 }  // namespace
 
@@ -144,27 +138,31 @@ std::unique_ptr<PrecompileDispatcher> PrecompileDispatcher::create()
     // Unified GPU installers. Each one is platform-agnostic — they
     // probe LUX_BACKEND_AUTO at install time and bind whichever
     // backend lux-gpu picks (Metal/CUDA/WebGPU). No #ifdef gates.
+    //
+    // Wrappers that fully GPU-dispatch:
+    //   0x01 ECRECOVER   → lux_gpu_ecrecover_batch
+    //   0x05 MODEXP      → lux_modexp (ABI v6, vtbl or CPU fallback)
+    //   0x08 BN256_PAIR  → lux_bn254_pairing (ABI v6, vtbl or CPU fallback)
+    //
+    // Wrappers that GPU-probe + CPU-forward today (will GPU-dispatch
+    // when their lux/gpu.h surfaces land):
+    //   0x0a POINT_EVAL  → needs EIP-4844 KZG-SRS in lux/gpu.h
+    //   0x0b..0x11 BLS12 → needs EIP-2537-compatible kernels in lux/gpu.h
     if (evm_precompile_install_ecrecover_gpu)
-        evm_precompile_install_ecrecover_gpu(d.get());     // 0x01 ECRECOVER
+        evm_precompile_install_ecrecover_gpu(d.get());
     if (evm_precompile_install_modexp_gpu)
-        evm_precompile_install_modexp_gpu(d.get());        // 0x05 MODEXP
+        evm_precompile_install_modexp_gpu(d.get());
     if (evm_precompile_install_bn256_gpu)
-        evm_precompile_install_bn256_gpu(d.get());         // 0x08 BN256_PAIRING
+        evm_precompile_install_bn256_gpu(d.get());
+    if (evm_precompile_install_point_eval_gpu)
+        evm_precompile_install_point_eval_gpu(d.get());
+    if (evm_precompile_install_bls12_381_gpu)
+        evm_precompile_install_bls12_381_gpu(d.get());
 
-    // Per-backend wrappers for precompiles whose lux/gpu.h surface
-    // isn't unified yet. These bind only when their platform's GPU
-    // is present (Metal on Apple, CUDA on CUDA builds).
+    // Apple-only: lux::accel CLOB path.
 #if defined(__APPLE__)
-    if (evm_precompile_install_bls12_381_metal)
-        evm_precompile_install_bls12_381_metal(d.get());   // 0x0b..0x11 BLS12-381 + KZG
-    if (evm_precompile_install_point_eval_metal)
-        evm_precompile_install_point_eval_metal(d.get());  // 0x0a POINT_EVAL
     if (evm_precompile_install_dex_match_metal)
         evm_precompile_install_dex_match_metal(d.get());   // 0x100 DEX_MATCH
-#endif
-#if defined(EVM_CUDA)
-    if (evm_precompile_install_bls12_381_cuda)
-        evm_precompile_install_bls12_381_cuda(d.get());    // 0x0a..0x11 BLS12-381 + KZG (stub)
 #endif
 
     return d;
