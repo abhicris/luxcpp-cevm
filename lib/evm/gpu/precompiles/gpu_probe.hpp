@@ -18,6 +18,9 @@
 
 #include "precompile_dispatch.hpp"
 
+#include <cstddef>
+#include <cstdint>
+
 namespace evm::gpu::precompile
 {
 
@@ -25,5 +28,19 @@ namespace evm::gpu::precompile
 /// is available (the dispatcher keeps CPU bound for that slot).
 /// Honours the LUX_BACKEND env override (metal/cuda/wgpu/dawn/cpu/auto).
 Backend probe_gpu_backend() noexcept;
+
+/// CLOB matcher dispatch helper. Calls lux_dex_match_clob (ABI v7)
+/// through the cached LuxGPU handle. Returns:
+///   true  — backend specialised the op, *out_len updated. Caller uses
+///           the output buffer.
+///   false — backend returned NOT_SUPPORTED or any other error. Caller
+///           falls back to its own CPU path.
+///
+/// Why a helper rather than letting dex_match_gpu include <lux/gpu.h>:
+/// the gpu header and <lux/accel/c_api.h> both export lux_tensor_*
+/// symbols with conflicting signatures. Funneling the dispatch through
+/// gpu_probe.cpp keeps the lux/gpu.h include in exactly one TU.
+bool try_gpu_dex_match_clob(const uint8_t* in, size_t in_len,
+                            uint8_t* out, size_t out_cap, size_t* out_len) noexcept;
 
 }  // namespace evm::gpu::precompile

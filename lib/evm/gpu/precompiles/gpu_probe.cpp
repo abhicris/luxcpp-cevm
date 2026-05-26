@@ -48,4 +48,24 @@ Backend probe_gpu_backend() noexcept
     return (tag == Backend::Cpu) ? Backend::None : tag;
 }
 
+namespace
+{
+LuxGPU* shared_gpu_handle()
+{
+    static LuxGPU* g = []() -> LuxGPU* {
+        return lux_gpu_create_with_backend(LUX_BACKEND_AUTO);
+    }();
+    return g;
+}
+}  // namespace
+
+bool try_gpu_dex_match_clob(const uint8_t* in, size_t in_len,
+                            uint8_t* out, size_t out_cap, size_t* out_len) noexcept
+{
+    LuxGPU* gpu = shared_gpu_handle();
+    if (!gpu || !out_len) return false;
+    const LuxError err = lux_dex_match_clob(gpu, in, in_len, out, out_cap, out_len);
+    return err == LUX_OK;
+}
+
 }  // namespace evm::gpu::precompile

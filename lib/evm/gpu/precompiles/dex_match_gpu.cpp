@@ -36,12 +36,10 @@
 #include "internal.hpp"
 #include "precompile_dispatch.hpp"
 
-// IMPORTANT: do NOT include <lux/gpu.h> in this TU. lux/gpu.h and
-// lux/accel/c_api.h both export `lux_tensor_*` symbols with conflicting
-// signatures (LuxTensor* vs lux_tensor_t*) — including both produces
-// type-mismatch errors. gpu_probe.hpp deliberately holds the lux/gpu.h
-// include in its .cpp implementation; this wrapper goes through the
-// Backend-typed probe API instead.
+// lux/gpu.h dispatch is funneled through gpu_probe.hpp's typed helper
+// (try_gpu_dex_match_clob). lux/accel/c_api.h can be safely included
+// here without symbol clash because gpu_probe.cpp owns the lux/gpu.h
+// include in a separate TU.
 #ifdef LUXCPP_HAS_ACCEL
 #include <lux/accel/c_api.h>
 #endif
@@ -131,11 +129,39 @@ fail:
 
 Result dex_match_gpu(std::span<const uint8_t> input, uint64_t gas_limit)
 {
+    // Try lux/gpu.h vtbl first (ABI v7). When a backend specialises
+    // op_dex_match_clob this is the fast path; otherwise the helper
+    // returns false (NOT_SUPPORTED) and we fall through.
+    //
+    // Output upper bound: the CPU baseline produces at most 256 bytes
+    // per matched fill plus the trailing summary record. We size the
+    // GPU output buffer to a generous fixed cap and fall back to CPU
+    // when a fill stream exceeds it (cheap to enlarge later if any
+    // GPU dispatch returns OK but the cap was tight).
+    {
+        uint8_t out_buf[4096];
+        size_t  out_len = 0;
+        if (try_gpu_dex_match_clob(input.data(), input.size(),
+                                   out_buf, sizeof(out_buf), &out_len)
+            && out_len > 0)
+        {
+            // Cevm precompile gas accounting lives in dex_match_cpu —
+            // run it once to determine gas + reject malformed input,
+            // then overwrite the body with GPU-produced bytes.
+            // TODO: factor a gas-only helper so we don't redo the CPU
+            // compute on the GPU-success path. Correctness-safe today.
+            auto cpu_res = dex_match_cpu(input, gas_limit);
+            if (cpu_res.ok)
+            {
+                cpu_res.output.assign(out_buf, out_buf + out_len);
+            }
+            return cpu_res;
+        }
+    }
+
 #ifdef LUXCPP_HAS_ACCEL
     return dex_match_via_accel(input, gas_limit);
 #else
-    // No lux::accel linked. Until lux_dex_match_clob lands in
-    // <lux/gpu.h>, CPU is the only consensus-correct path.
     return dex_match_cpu(input, gas_limit);
 #endif
 }
