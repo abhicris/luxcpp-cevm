@@ -26,9 +26,9 @@ The lux-gpu library handles backend selection: M4 Max → Metal, DGX Spark → C
 | `0x07` | BN256_MUL | — | — | — | — | 6000 gas, same |
 | `0x08` | BN256_PAIRING | `bn256_gpu.cpp` | ✓ | ✓ | ✓ | **yes** — `lux_bn254_pairing` (ABI v6) |
 | `0x09` | BLAKE2F | — | — | — | — | per-call too cheap |
-| `0x0a` | POINT_EVAL | `point_eval_gpu.cpp` | ✓ | ✓ | ✓ | GPU-probe today; CPU-forward until EIP-4844 SRS lands in `<lux/gpu.h>` |
-| `0x0b..0x11` | BLS12-381 | `bls12_381_gpu.cpp` | ✓ | ✓ | ✓ | GPU-probe today; CPU-forward until EIP-2537 verifier lands in `<lux/gpu.h>` |
-| `0x100` | DEX_MATCH | `dex_match_gpu.cpp` | ✓ | ✓ | ✓ | GPU-probe today; Apple uses lux::accel CLOB session, non-Apple CPU-forwards until `lux_dex_match_clob` lands in `<lux/gpu.h>` |
+| `0x0a` | POINT_EVAL | `point_eval_gpu.cpp` | ✓ | ✓ | ✓ | **yes** — `lux_kzg_verify_eip4844` (ABI v7) — vtbl-or-CPU-fallback |
+| `0x0b..0x11` | BLS12-381 | `bls12_381_gpu.cpp` | ✓ | ✓ | ✓ | **yes** — `lux_bls12_381_*_eip2537` (7 entries, ABI v7) — vtbl-or-CPU-fallback |
+| `0x100` | DEX_MATCH | `dex_match_gpu.cpp` | ✓ | ✓ | ✓ | **yes** — `lux_dex_match_clob` (ABI v7) — vtbl, then Apple lux::accel, then CPU |
 
 **Legend**
 - ✓ — wrapper binds this backend at install time (probe succeeded)
@@ -100,12 +100,20 @@ ctest --test-dir build -j8 --output-on-failure
 LUX_BACKEND=wgpu ctest --test-dir build   # forces Vulkan path
 ```
 
-## Remaining work to make every "GPU-probe today" wrapper "GPU dispatch today"
+## ABI v7 — all 6 GPU-aware precompiles dispatch through lux/gpu.h
 
-| Wrapper | Blocker | Effort |
+The remaining work is on the **backend plugin** side, not the wrapper side. To
+make a precompile actually run on GPU rather than CPU-fall-back, the bound
+backend plugin needs to specialise the relevant op_* vtbl slot:
+
+| Precompile | Vtbl slot to specialise | What the plugin must implement |
 |---|---|---|
-| `point_eval_gpu` | Add EIP-4844 KZG verifier with canonical SRS to `<lux/gpu.h>` (e.g. `lux_kzg_verify_eip4844(commitment[48], proof[48], z[32], y[32], &result)` that bakes the trusted-setup G2) | small — kernel exists, plumb the SRS |
-| `bls12_381_gpu` | Add EIP-2537-compatible entry points to `<lux/gpu.h>` with the 16-byte zero padding + R-subgroup checks. 7 functions (one per address). | medium — input format work, kernels need subgroup checks |
-| `dex_match_gpu` | Add `lux_dex_match_clob` to `<lux/gpu.h>` wrapping the existing kernels in `luxcpp/{cuda,metal,webgpu}/kernels/gpu/dex_swap.*` | small — kernels exist on all 3 platforms, just need the C API shim |
+| `0x0a` POINT_EVAL | `op_kzg_verify_eip4844` | KZG pairing equality check with the canonical EIP-4844 trusted-setup G2 baked in. Input is 4×32/48-byte arrays. |
+| `0x0b..0x11` BLS12-381 | `op_bls12_381_*_eip2537` (7 slots) | EIP-2537-format input parsing (16-byte zero padding per 48-byte Fp element) + R-subgroup checks + the curve op. CPU baseline (blst-backed) in cevm sets the byte-equal target. |
+| `0x100` DEX_MATCH | `op_dex_match_clob` | CLOB matching against the supplied book snapshot. Output buffer is caller-allocated; backend writes `*out_len` bytes. Match the CPU baseline byte-for-byte for consensus. |
 
-Once each surface lands, replace the CPU-forward in the corresponding `*_gpu.cpp` wrapper with the `lux_*` call. No other file changes; the dispatcher / Backend tag / probe logic stays the same.
+The CPU vtbl slots in lux-gpu's cpu_backend currently return
+`LUX_BACKEND_ERROR_NOT_SUPPORTED` — the cevm wrapper falls back to the
+blst-backed CPU baseline (consensus-correct, same output bytes). When a
+backend plugin (CUDA in lux-private, future Metal/WebGPU) implements the
+vtbl slot, the GPU path lights up with no cevm-side change.
