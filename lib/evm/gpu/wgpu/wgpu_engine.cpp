@@ -120,9 +120,16 @@ public:
     WGPUQueue    queue()    const { return queue_; }
     WGPUComputePipeline keccak_pipeline() const { return keccak_pipe_; }
     WGPUBindGroupLayout keccak_bgl() const { return keccak_bgl_; }
+    WGPUComputePipeline tx_validate_pipeline() const { return tx_validate_pipe_; }
+    WGPUComputePipeline tx_validate_nonce_pipeline() const { return tx_validate_nonce_pipe_; }
+    WGPUBindGroupLayout tx_validate_bgl() const { return tx_validate_bgl_; }
 
     ~Engine()
     {
+        if (tx_validate_bgl_)        wgpuBindGroupLayoutRelease(tx_validate_bgl_);
+        if (tx_validate_nonce_pipe_) wgpuComputePipelineRelease(tx_validate_nonce_pipe_);
+        if (tx_validate_pipe_)       wgpuComputePipelineRelease(tx_validate_pipe_);
+        if (tx_validate_mod_)        wgpuShaderModuleRelease(tx_validate_mod_);
         if (keccak_bgl_)  wgpuBindGroupLayoutRelease(keccak_bgl_);
         if (keccak_pipe_) wgpuComputePipelineRelease(keccak_pipe_);
         if (keccak_mod_)  wgpuShaderModuleRelease(keccak_mod_);
@@ -149,6 +156,7 @@ private:
         if (!queue_) return;
 
         if (!build_keccak_pipeline()) return;
+        if (!build_tx_validate_pipelines()) return;
         ok_ = true;
     }
 
@@ -234,6 +242,75 @@ private:
         return keccak_bgl_ != nullptr;
     }
 
+    // tx_validate.wgsl has two compute entries (validate_transactions and
+    // validate_nonce_ordering) sharing the same @group(0) bindings. To let
+    // ONE bind group serve BOTH pipelines (wgpu-native is strict about
+    // layout identity, not structural equivalence), build an explicit
+    // shared layout + pipeline layout and pass to both pipelines.
+    bool build_tx_validate_pipelines()
+    {
+        const std::string src(kCevmWGSL_TxValidate);
+
+        WGPUShaderSourceWGSL wgsl{};
+        wgsl.chain.next = nullptr;
+        wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+        wgsl.code = sv(src);
+        WGPUShaderModuleDescriptor sd{};
+        sd.nextInChain = &wgsl.chain;
+        tx_validate_mod_ = wgpuDeviceCreateShaderModule(device_, &sd);
+        if (!tx_validate_mod_) return false;
+
+        // Explicit bind group layout mirroring the @group(0) bindings.
+        WGPUBindGroupLayoutEntry bgle[5]{};
+        // 0: txs — read-only storage
+        bgle[0].binding = 0;
+        bgle[0].visibility = WGPUShaderStage_Compute;
+        bgle[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        // 1: state — read-only storage
+        bgle[1].binding = 1;
+        bgle[1].visibility = WGPUShaderStage_Compute;
+        bgle[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        // 2: valid_flags — read-write storage
+        bgle[2].binding = 2;
+        bgle[2].visibility = WGPUShaderStage_Compute;
+        bgle[2].buffer.type = WGPUBufferBindingType_Storage;
+        // 3: error_codes — read-write storage
+        bgle[3].binding = 3;
+        bgle[3].visibility = WGPUShaderStage_Compute;
+        bgle[3].buffer.type = WGPUBufferBindingType_Storage;
+        // 4: num_txs — uniform
+        bgle[4].binding = 4;
+        bgle[4].visibility = WGPUShaderStage_Compute;
+        bgle[4].buffer.type = WGPUBufferBindingType_Uniform;
+
+        WGPUBindGroupLayoutDescriptor bgld{};
+        bgld.entryCount = 5;
+        bgld.entries = bgle;
+        tx_validate_bgl_ = wgpuDeviceCreateBindGroupLayout(device_, &bgld);
+        if (!tx_validate_bgl_) return false;
+
+        WGPUPipelineLayoutDescriptor pld{};
+        pld.bindGroupLayoutCount = 1;
+        pld.bindGroupLayouts = &tx_validate_bgl_;
+        WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(device_, &pld);
+        if (!pl) return false;
+
+        WGPUComputePipelineDescriptor vd{};
+        vd.compute.module = tx_validate_mod_;
+        vd.compute.entryPoint = sv("validate_transactions");
+        vd.layout = pl;
+        tx_validate_pipe_ = wgpuDeviceCreateComputePipeline(device_, &vd);
+
+        WGPUComputePipelineDescriptor nd{};
+        nd.compute.module = tx_validate_mod_;
+        nd.compute.entryPoint = sv("validate_nonce_ordering");
+        nd.layout = pl;
+        tx_validate_nonce_pipe_ = wgpuDeviceCreateComputePipeline(device_, &nd);
+
+        wgpuPipelineLayoutRelease(pl);
+        return tx_validate_pipe_ != nullptr && tx_validate_nonce_pipe_ != nullptr;
+    }
+
 private:
     WGPUInstance instance_ = nullptr;
     WGPUAdapter  adapter_  = nullptr;
@@ -242,6 +319,10 @@ private:
     WGPUShaderModule    keccak_mod_  = nullptr;
     WGPUComputePipeline keccak_pipe_ = nullptr;
     WGPUBindGroupLayout keccak_bgl_  = nullptr;
+    WGPUShaderModule    tx_validate_mod_         = nullptr;
+    WGPUComputePipeline tx_validate_pipe_        = nullptr;
+    WGPUComputePipeline tx_validate_nonce_pipe_  = nullptr;
+    WGPUBindGroupLayout tx_validate_bgl_         = nullptr;
     bool ok_ = false;
 };
 
@@ -444,6 +525,177 @@ bool keccak256_single(const uint8_t* data, std::size_t len, uint8_t* digest32)
     return keccak256_batch(data, len, &off, &length, 1, digest32);
 }
 
+// ============================================================================
+// tx_validate_batch — dispatches tx_validate.wgsl over a batch of txs.
+// ============================================================================
+//
+// Buffer layout is byte-identical to metal/cuda host shims:
+//   tx_records[80*num_txs]   — see TxValidateInput in
+//                              lib/evm/gpu/metal/tx_validate_host.hpp.
+//   acct_records[40*table]   — see AccountLookup.
+//   valid_flags[num_txs]     — output (0/1 per tx).
+//   error_codes[num_txs]     — output bitfield (ERR_* constants in WGSL).
+//
+// Dispatches in order:
+//   1. validate_transactions      — per-tx field + balance + gas + nonce check
+//   2. validate_nonce_ordering    — per-tx scan to reject out-of-order same-sender
+//
+// Both share the same bind group; the second pipeline re-reads valid_flags
+// written by the first. Empty batch is a successful no-op.
+bool tx_validate_batch(
+    const void* tx_records, std::size_t num_txs,
+    const void* acct_records, std::size_t table_size,
+    uint32_t* valid_flags,
+    uint32_t* error_codes)
+{
+    if (num_txs == 0) return true;
+    if (!tx_records || !valid_flags || !error_codes) return false;
+    if (table_size > 0 && !acct_records) return false;
+
+    auto& eng = Engine::get();
+    if (!eng.ok()) return false;
+
+    WGPUDevice dev   = eng.device();
+    WGPUQueue  queue = eng.queue();
+
+    constexpr std::size_t kTxRecBytes   = 80;  // sizeof(TxValidateInput)
+    constexpr std::size_t kAcctRecBytes = 40;  // sizeof(AccountLookup)
+
+    const std::size_t txs_bytes    = num_txs * kTxRecBytes;
+    const std::size_t state_bytes  = table_size == 0 ? 4 : table_size * kAcctRecBytes;
+    const std::size_t flags_bytes  = num_txs * sizeof(uint32_t);
+    const std::size_t errors_bytes = num_txs * sizeof(uint32_t);
+
+    // Empty state must still allocate a valid 4-byte buffer for the binding.
+    std::vector<uint8_t> zero_state;
+    const void* state_ptr = acct_records;
+    if (table_size == 0) {
+        zero_state.assign(4, 0);
+        state_ptr = zero_state.data();
+    }
+
+    WGPUBuffer txs_buf    = make_storage_buf(dev, txs_bytes,    false);
+    WGPUBuffer state_buf  = make_storage_buf(dev, state_bytes,  false);
+    WGPUBuffer flags_buf  = make_storage_buf(dev, flags_bytes,  true);
+    WGPUBuffer errors_buf = make_storage_buf(dev, errors_bytes, true);
+    WGPUBuffer count_buf  = make_uniform_buf(dev, 16);  // num_txs uniform; 16-byte aligned
+    WGPUBuffer read_flags = make_staging_buf(dev, flags_bytes);
+    WGPUBuffer read_errs  = make_staging_buf(dev, errors_bytes);
+    if (!txs_buf || !state_buf || !flags_buf || !errors_buf ||
+        !count_buf || !read_flags || !read_errs)
+    {
+        if (txs_buf)    wgpuBufferRelease(txs_buf);
+        if (state_buf)  wgpuBufferRelease(state_buf);
+        if (flags_buf)  wgpuBufferRelease(flags_buf);
+        if (errors_buf) wgpuBufferRelease(errors_buf);
+        if (count_buf)  wgpuBufferRelease(count_buf);
+        if (read_flags) wgpuBufferRelease(read_flags);
+        if (read_errs)  wgpuBufferRelease(read_errs);
+        return false;
+    }
+
+    // Initialise valid_flags + error_codes to zero. validate_transactions
+    // overwrites them; the zero-init guards against partial writes if the
+    // kernel skips early (e.g. tid >= num_txs).
+    std::vector<uint32_t> zero_u32(num_txs, 0);
+    wgpuQueueWriteBuffer(queue, txs_buf,    0, tx_records, txs_bytes);
+    wgpuQueueWriteBuffer(queue, state_buf,  0, state_ptr,  state_bytes);
+    wgpuQueueWriteBuffer(queue, flags_buf,  0, zero_u32.data(), flags_bytes);
+    wgpuQueueWriteBuffer(queue, errors_buf, 0, zero_u32.data(), errors_bytes);
+    uint32_t count_vec[4] = { static_cast<uint32_t>(num_txs), 0u, 0u, 0u };
+    wgpuQueueWriteBuffer(queue, count_buf,  0, count_vec, sizeof(count_vec));
+
+    WGPUBindGroupEntry entries[5]{};
+    entries[0].binding = 0; entries[0].buffer = txs_buf;    entries[0].size = txs_bytes;
+    entries[1].binding = 1; entries[1].buffer = state_buf;  entries[1].size = state_bytes;
+    entries[2].binding = 2; entries[2].buffer = flags_buf;  entries[2].size = flags_bytes;
+    entries[3].binding = 3; entries[3].buffer = errors_buf; entries[3].size = errors_bytes;
+    entries[4].binding = 4; entries[4].buffer = count_buf;  entries[4].size = 16;
+
+    WGPUBindGroupDescriptor bgd{};
+    bgd.layout = eng.tx_validate_bgl();
+    bgd.entryCount = 5;
+    bgd.entries = entries;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev, &bgd);
+    if (!bg)
+    {
+        wgpuBufferRelease(txs_buf); wgpuBufferRelease(state_buf);
+        wgpuBufferRelease(flags_buf); wgpuBufferRelease(errors_buf);
+        wgpuBufferRelease(count_buf);
+        wgpuBufferRelease(read_flags); wgpuBufferRelease(read_errs);
+        return false;
+    }
+
+    WGPUCommandEncoderDescriptor ed{};
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, &ed);
+
+    const uint32_t groups = static_cast<uint32_t>((num_txs + 63) / 64);
+
+    // Pass 1: validate_transactions — full field check + balance + gas + nonce.
+    {
+        WGPUComputePassDescriptor pd{};
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+        wgpuComputePassEncoderSetPipeline(pass, eng.tx_validate_pipeline());
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+    }
+    // Pass 2: validate_nonce_ordering — re-reads valid_flags from pass 1
+    // to reject same-sender out-of-order txs. Shares the bind group via
+    // the explicit shared pipeline layout built in build_tx_validate_pipelines.
+    {
+        WGPUComputePassDescriptor pd{};
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+        wgpuComputePassEncoderSetPipeline(pass, eng.tx_validate_nonce_pipeline());
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+    }
+
+    wgpuCommandEncoderCopyBufferToBuffer(enc, flags_buf,  0, read_flags, 0, flags_bytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, errors_buf, 0, read_errs,  0, errors_bytes);
+
+    WGPUCommandBufferDescriptor cbd{};
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+
+    drain(eng.instance(), dev);
+
+    bool ok = wait_map(eng.instance(), dev, read_flags, WGPUMapMode_Read, 0, flags_bytes);
+    if (ok)
+    {
+        const void* m = wgpuBufferGetConstMappedRange(read_flags, 0, flags_bytes);
+        if (m) std::memcpy(valid_flags, m, flags_bytes);
+        else   ok = false;
+        wgpuBufferUnmap(read_flags);
+    }
+    if (ok)
+    {
+        ok = wait_map(eng.instance(), dev, read_errs, WGPUMapMode_Read, 0, errors_bytes);
+        if (ok)
+        {
+            const void* m = wgpuBufferGetConstMappedRange(read_errs, 0, errors_bytes);
+            if (m) std::memcpy(error_codes, m, errors_bytes);
+            else   ok = false;
+            wgpuBufferUnmap(read_errs);
+        }
+    }
+
+    wgpuBufferRelease(txs_buf);
+    wgpuBufferRelease(state_buf);
+    wgpuBufferRelease(flags_buf);
+    wgpuBufferRelease(errors_buf);
+    wgpuBufferRelease(count_buf);
+    wgpuBufferRelease(read_flags);
+    wgpuBufferRelease(read_errs);
+    return ok;
+}
+
 }  // namespace evm::gpu::wgpu_backend
 
 #else  // !LUX_CEVM_HAS_WGPU_RUNTIME
@@ -468,6 +720,13 @@ bool keccak256_batch(const uint8_t* /*inputs*/,
 
 bool keccak256_single(const uint8_t* /*data*/, std::size_t /*len*/,
                       uint8_t* /*digest32*/)
+{
+    return false;
+}
+
+bool tx_validate_batch(const void* /*tx_records*/, std::size_t /*num_txs*/,
+                       const void* /*acct_records*/, std::size_t /*table_size*/,
+                       uint32_t* /*valid_flags*/, uint32_t* /*error_codes*/)
 {
     return false;
 }

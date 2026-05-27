@@ -70,4 +70,27 @@ bool keccak256_single(const uint8_t* data,
                       std::size_t len,
                       uint8_t* digest32);
 
+// ─────────────────────────────────────────────────────────────────────────
+// tx_validate — GPU-resident transaction validation against an account
+// state table. Mirrors metal::tx_validate_host: dispatches the
+// validate_transactions WGSL kernel followed by validate_nonce_ordering
+// over the same buffer set, writing per-tx valid_flag + error_code.
+//
+// Buffer layouts match the WGSL kernel's @group(0) bindings — which in
+// turn match metal/cuda byte-for-byte:
+//   * TxValidate input record: 80 bytes (20 u32 words) — see TxValidateInput
+//     in lib/evm/gpu/metal/tx_validate_host.hpp.
+//   * Account record:          40 bytes (10 u32 words) — see AccountLookup.
+//   * valid_flags / error_codes: 4 bytes per tx (output).
+//
+// Returns true on successful GPU dispatch. On runtime failure (no
+// adapter, OOM, etc.) returns false — caller falls back to the cevm
+// CPU validator for byte-equal consensus output.
+// ─────────────────────────────────────────────────────────────────────────
+bool tx_validate_batch(
+    const void* tx_records,    std::size_t num_txs,    // each rec = 80 B
+    const void* acct_records,  std::size_t table_size, // each rec = 40 B
+    uint32_t* valid_flags,    // num_txs entries
+    uint32_t* error_codes);   // num_txs entries
+
 }  // namespace evm::gpu::wgpu_backend
