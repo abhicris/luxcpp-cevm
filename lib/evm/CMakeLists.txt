@@ -1462,6 +1462,10 @@ if(LUX_LICENSE_FOUND)
         add_test(NAME cevm-gpu-license COMMAND cevm-gpu-license-test)
         set_property(TEST cevm-gpu-license PROPERTY
             ENVIRONMENT "LUX_LICENSE_CLI=${_lux_license_cli}")
+        # Same Metal-device contention as test_coverage_complete — direct
+        # invocation passes, ctest -j8 racing other Metal tests sometimes
+        # gets SIGBUS at startup. Serialise to remove the contention.
+        set_tests_properties(cevm-gpu-license PROPERTIES RUN_SERIAL TRUE)
     endif()
 endif()
 
