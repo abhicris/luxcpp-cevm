@@ -123,9 +123,20 @@ public:
     WGPUComputePipeline tx_validate_pipeline() const { return tx_validate_pipe_; }
     WGPUComputePipeline tx_validate_nonce_pipeline() const { return tx_validate_nonce_pipe_; }
     WGPUBindGroupLayout tx_validate_bgl() const { return tx_validate_bgl_; }
+    WGPUComputePipeline state_table_lookup_pipeline() const { return state_lookup_pipe_; }
+    WGPUComputePipeline state_table_insert_pipeline() const { return state_insert_pipe_; }
+    WGPUBindGroupLayout state_lookup_bgl() const { return state_lookup_bgl_; }
+    WGPUBindGroupLayout state_insert_bgl() const { return state_insert_bgl_; }
+    WGPUBindGroupLayout state_empty_bgl()  const { return state_empty_bgl_; }
 
     ~Engine()
     {
+        if (state_empty_bgl_)        wgpuBindGroupLayoutRelease(state_empty_bgl_);
+        if (state_insert_bgl_)       wgpuBindGroupLayoutRelease(state_insert_bgl_);
+        if (state_lookup_bgl_)       wgpuBindGroupLayoutRelease(state_lookup_bgl_);
+        if (state_insert_pipe_)      wgpuComputePipelineRelease(state_insert_pipe_);
+        if (state_lookup_pipe_)      wgpuComputePipelineRelease(state_lookup_pipe_);
+        if (state_table_mod_)        wgpuShaderModuleRelease(state_table_mod_);
         if (tx_validate_bgl_)        wgpuBindGroupLayoutRelease(tx_validate_bgl_);
         if (tx_validate_nonce_pipe_) wgpuComputePipelineRelease(tx_validate_nonce_pipe_);
         if (tx_validate_pipe_)       wgpuComputePipelineRelease(tx_validate_pipe_);
@@ -157,6 +168,7 @@ private:
 
         if (!build_keccak_pipeline()) return;
         if (!build_tx_validate_pipelines()) return;
+        if (!build_state_table_pipelines()) return;
         ok_ = true;
     }
 
@@ -311,6 +323,112 @@ private:
         return tx_validate_pipe_ != nullptr && tx_validate_nonce_pipe_ != nullptr;
     }
 
+    // state_table.wgsl has two compute entries with DIFFERENT bind groups
+    // (account_lookup_batch uses @group(0); account_insert_batch uses
+    // @group(1)). Build both pipelines off one shader module with two
+    // separate explicit bind-group layouts.
+    bool build_state_table_pipelines()
+    {
+        const std::string src(kCevmWGSL_StateTable);
+
+        WGPUShaderSourceWGSL wgsl{};
+        wgsl.chain.next = nullptr;
+        wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+        wgsl.code = sv(src);
+        WGPUShaderModuleDescriptor sd{};
+        sd.nextInChain = &wgsl.chain;
+        state_table_mod_ = wgpuDeviceCreateShaderModule(device_, &sd);
+        if (!state_table_mod_) return false;
+
+        // ── Lookup bind group layout (@group(0), 5 entries) ──────────────
+        // 0: acct_keys     — <storage, read>       → ReadOnlyStorage
+        // 1: acct_table    — <storage, read>       → ReadOnlyStorage
+        //                    (atomic<u32> array — atomicLoad is permitted
+        //                    on read-only storage per WGSL spec).
+        // 2: acct_results  — <storage, read_write> → Storage
+        // 3: acct_found    — <storage, read_write> → Storage
+        // 4: acct_params   — <uniform>             → Uniform
+        WGPUBindGroupLayoutEntry look[5]{};
+        look[0].binding = 0; look[0].visibility = WGPUShaderStage_Compute;
+        look[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        look[1].binding = 1; look[1].visibility = WGPUShaderStage_Compute;
+        look[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        look[2].binding = 2; look[2].visibility = WGPUShaderStage_Compute;
+        look[2].buffer.type = WGPUBufferBindingType_Storage;
+        look[3].binding = 3; look[3].visibility = WGPUShaderStage_Compute;
+        look[3].buffer.type = WGPUBufferBindingType_Storage;
+        look[4].binding = 4; look[4].visibility = WGPUShaderStage_Compute;
+        look[4].buffer.type = WGPUBufferBindingType_Uniform;
+        WGPUBindGroupLayoutDescriptor look_bgld{};
+        look_bgld.entryCount = 5;
+        look_bgld.entries = look;
+        state_lookup_bgl_ = wgpuDeviceCreateBindGroupLayout(device_, &look_bgld);
+        if (!state_lookup_bgl_) return false;
+
+        // ── Insert bind group layout (@group(1), 4 entries) ──────────────
+        // 0: ins_keys      — read-only storage (count * 5 u32)
+        // 1: ins_data      — read-only storage (count * 26 u32)
+        // 2: ins_table     — read-write storage (atomic<u32> array)
+        // 3: ins_params    — uniform (BatchParams)
+        WGPUBindGroupLayoutEntry ins[4]{};
+        ins[0].binding = 0; ins[0].visibility = WGPUShaderStage_Compute;
+        ins[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        ins[1].binding = 1; ins[1].visibility = WGPUShaderStage_Compute;
+        ins[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        ins[2].binding = 2; ins[2].visibility = WGPUShaderStage_Compute;
+        ins[2].buffer.type = WGPUBufferBindingType_Storage;
+        ins[3].binding = 3; ins[3].visibility = WGPUShaderStage_Compute;
+        ins[3].buffer.type = WGPUBufferBindingType_Uniform;
+        WGPUBindGroupLayoutDescriptor ins_bgld{};
+        ins_bgld.entryCount = 4;
+        ins_bgld.entries = ins;
+        state_insert_bgl_ = wgpuDeviceCreateBindGroupLayout(device_, &ins_bgld);
+        if (!state_insert_bgl_) return false;
+
+        // ── Pipeline layouts ─────────────────────────────────────────────
+        // Lookup pipeline only uses @group(0).
+        WGPUPipelineLayoutDescriptor look_pld{};
+        WGPUBindGroupLayout look_bgls[1] = { state_lookup_bgl_ };
+        look_pld.bindGroupLayoutCount = 1;
+        look_pld.bindGroupLayouts = look_bgls;
+        WGPUPipelineLayout look_pl = wgpuDeviceCreatePipelineLayout(device_, &look_pld);
+        if (!look_pl) return false;
+
+        // Insert pipeline uses @group(1). Pipeline layout must cover
+        // groups [0..1]; @group(0) is empty. Build a zero-entry BGL for
+        // slot 0 so the layout is well-formed without forcing us to
+        // bind anything at dispatch time.
+        WGPUBindGroupLayoutDescriptor empty_bgld{};
+        empty_bgld.entryCount = 0;
+        empty_bgld.entries = nullptr;
+        WGPUBindGroupLayout empty_bgl = wgpuDeviceCreateBindGroupLayout(device_, &empty_bgld);
+        if (!empty_bgl) { wgpuPipelineLayoutRelease(look_pl); return false; }
+        state_empty_bgl_ = empty_bgl;  // owned by Engine
+
+        WGPUPipelineLayoutDescriptor ins_pld{};
+        WGPUBindGroupLayout ins_bgls[2] = { empty_bgl, state_insert_bgl_ };
+        ins_pld.bindGroupLayoutCount = 2;
+        ins_pld.bindGroupLayouts = ins_bgls;
+        WGPUPipelineLayout ins_pl = wgpuDeviceCreatePipelineLayout(device_, &ins_pld);
+        if (!ins_pl) { wgpuPipelineLayoutRelease(look_pl); return false; }
+
+        WGPUComputePipelineDescriptor lpd{};
+        lpd.compute.module = state_table_mod_;
+        lpd.compute.entryPoint = sv("account_lookup_batch");
+        lpd.layout = look_pl;
+        state_lookup_pipe_ = wgpuDeviceCreateComputePipeline(device_, &lpd);
+
+        WGPUComputePipelineDescriptor ipd{};
+        ipd.compute.module = state_table_mod_;
+        ipd.compute.entryPoint = sv("account_insert_batch");
+        ipd.layout = ins_pl;
+        state_insert_pipe_ = wgpuDeviceCreateComputePipeline(device_, &ipd);
+
+        wgpuPipelineLayoutRelease(look_pl);
+        wgpuPipelineLayoutRelease(ins_pl);
+        return state_lookup_pipe_ != nullptr && state_insert_pipe_ != nullptr;
+    }
+
 private:
     WGPUInstance instance_ = nullptr;
     WGPUAdapter  adapter_  = nullptr;
@@ -323,6 +441,12 @@ private:
     WGPUComputePipeline tx_validate_pipe_        = nullptr;
     WGPUComputePipeline tx_validate_nonce_pipe_  = nullptr;
     WGPUBindGroupLayout tx_validate_bgl_         = nullptr;
+    WGPUShaderModule    state_table_mod_   = nullptr;
+    WGPUComputePipeline state_lookup_pipe_ = nullptr;
+    WGPUComputePipeline state_insert_pipe_ = nullptr;
+    WGPUBindGroupLayout state_lookup_bgl_  = nullptr;
+    WGPUBindGroupLayout state_insert_bgl_  = nullptr;
+    WGPUBindGroupLayout state_empty_bgl_   = nullptr;  // placeholder @group(0) for insert
     bool ok_ = false;
 };
 
@@ -696,6 +820,299 @@ bool tx_validate_batch(
     return ok;
 }
 
+// ============================================================================
+// state_table_insert — dispatches account_insert_batch from state_table.wgsl.
+// ============================================================================
+//
+// Table buffer layout per entry (132 B = 33 u32):
+//   [0..4]   addr key   (5 u32)
+//   [5]      key_valid  (1 u32 — 0 = empty, 1 = occupied)
+//   [6]      pad
+//   [7..32]  AccountData (26 u32 = nonce + balance + code_hash + storage_root)
+//
+// capacity must be a power of two. The table buffer is read/written
+// atomically by the kernel; caller passes a pre-allocated table (zeroed
+// for fresh insert, or the prior block's table for incremental update).
+// On success the table buffer is read back into `table`.
+bool state_table_insert(
+    void* table, std::size_t capacity,
+    const uint8_t* keys, std::size_t num_inserts,
+    const uint8_t* data)
+{
+    if (!table || capacity == 0) return false;
+    if ((capacity & (capacity - 1)) != 0) return false;  // power-of-two
+    if (num_inserts > 0 && (!keys || !data)) return false;
+    if (num_inserts == 0) return true;
+
+    auto& eng = Engine::get();
+    if (!eng.ok()) return false;
+
+    WGPUDevice dev   = eng.device();
+    WGPUQueue  queue = eng.queue();
+
+    constexpr std::size_t kEntryBytes = 132;   // 33 u32
+    constexpr std::size_t kKeyBytes   = 20;    // 5 u32 (per-key in packed buffer)
+    constexpr std::size_t kKeyU32     = 5;
+    constexpr std::size_t kDataU32    = 26;
+    constexpr std::size_t kDataBytes  = kDataU32 * 4;  // 104
+
+    // Pack keys into 5*u32 records (caller supplies raw 20-byte addresses).
+    std::vector<uint32_t> packed_keys(num_inserts * kKeyU32);
+    for (std::size_t i = 0; i < num_inserts; ++i)
+    {
+        uint32_t* dst = packed_keys.data() + i * kKeyU32;
+        const uint8_t* src = keys + i * kKeyBytes;
+        std::memcpy(dst, src, kKeyBytes);
+    }
+
+    const std::size_t keys_bytes  = packed_keys.size() * sizeof(uint32_t);
+    const std::size_t data_bytes  = num_inserts * kDataBytes;
+    const std::size_t table_bytes = capacity * kEntryBytes;
+
+    WGPUBuffer keys_buf   = make_storage_buf(dev, keys_bytes,  false);
+    WGPUBuffer data_buf   = make_storage_buf(dev, data_bytes,  false);
+    WGPUBuffer table_buf  = make_storage_buf(dev, table_bytes, true);
+    WGPUBuffer params_buf = make_uniform_buf(dev, 16);  // BatchParams + pad
+    WGPUBuffer read_buf   = make_staging_buf(dev, table_bytes);
+    if (!keys_buf || !data_buf || !table_buf || !params_buf || !read_buf)
+    {
+        if (keys_buf)   wgpuBufferRelease(keys_buf);
+        if (data_buf)   wgpuBufferRelease(data_buf);
+        if (table_buf)  wgpuBufferRelease(table_buf);
+        if (params_buf) wgpuBufferRelease(params_buf);
+        if (read_buf)   wgpuBufferRelease(read_buf);
+        return false;
+    }
+
+    wgpuQueueWriteBuffer(queue, keys_buf,  0, packed_keys.data(), keys_bytes);
+    wgpuQueueWriteBuffer(queue, data_buf,  0, data, data_bytes);
+    wgpuQueueWriteBuffer(queue, table_buf, 0, table, table_bytes);
+    uint32_t params[4] = {
+        static_cast<uint32_t>(num_inserts),
+        static_cast<uint32_t>(capacity),
+        0u, 0u };
+    wgpuQueueWriteBuffer(queue, params_buf, 0, params, sizeof(params));
+
+    WGPUBindGroupEntry ins[4]{};
+    ins[0].binding = 0; ins[0].buffer = keys_buf;   ins[0].size = keys_bytes;
+    ins[1].binding = 1; ins[1].buffer = data_buf;   ins[1].size = data_bytes;
+    ins[2].binding = 2; ins[2].buffer = table_buf;  ins[2].size = table_bytes;
+    ins[3].binding = 3; ins[3].buffer = params_buf; ins[3].size = 16;
+    WGPUBindGroupDescriptor bgd{};
+    bgd.layout = eng.state_insert_bgl();
+    bgd.entryCount = 4;
+    bgd.entries = ins;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev, &bgd);
+    if (!bg)
+    {
+        wgpuBufferRelease(keys_buf); wgpuBufferRelease(data_buf);
+        wgpuBufferRelease(table_buf); wgpuBufferRelease(params_buf);
+        wgpuBufferRelease(read_buf);
+        return false;
+    }
+
+    // Insert pipeline layout has @group(0) = empty BGL + @group(1) = ins BGL.
+    // Build a zero-entry bind group for slot 0 so the dispatch is valid.
+    WGPUBindGroupDescriptor empty_bgd{};
+    empty_bgd.layout = eng.state_empty_bgl();
+    empty_bgd.entryCount = 0;
+    empty_bgd.entries = nullptr;
+    WGPUBindGroup empty_bg = wgpuDeviceCreateBindGroup(dev, &empty_bgd);
+    if (!empty_bg)
+    {
+        wgpuBindGroupRelease(bg);
+        wgpuBufferRelease(keys_buf); wgpuBufferRelease(data_buf);
+        wgpuBufferRelease(table_buf); wgpuBufferRelease(params_buf);
+        wgpuBufferRelease(read_buf);
+        return false;
+    }
+
+    WGPUCommandEncoderDescriptor ed{};
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, &ed);
+    {
+        WGPUComputePassDescriptor pd{};
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+        wgpuComputePassEncoderSetPipeline(pass, eng.state_table_insert_pipeline());
+        wgpuComputePassEncoderSetBindGroup(pass, 0, empty_bg, 0, nullptr);
+        wgpuComputePassEncoderSetBindGroup(pass, 1, bg, 0, nullptr);
+        const uint32_t groups = static_cast<uint32_t>((num_inserts + 63) / 64);
+        wgpuComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+    }
+    wgpuCommandEncoderCopyBufferToBuffer(enc, table_buf, 0, read_buf, 0, table_bytes);
+
+    WGPUCommandBufferDescriptor cbd{};
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+    wgpuBindGroupRelease(empty_bg);
+
+    drain(eng.instance(), dev);
+
+    bool ok = wait_map(eng.instance(), dev, read_buf, WGPUMapMode_Read, 0, table_bytes);
+    if (ok)
+    {
+        const void* m = wgpuBufferGetConstMappedRange(read_buf, 0, table_bytes);
+        if (m) std::memcpy(table, m, table_bytes);
+        else   ok = false;
+        wgpuBufferUnmap(read_buf);
+    }
+
+    wgpuBufferRelease(keys_buf);
+    wgpuBufferRelease(data_buf);
+    wgpuBufferRelease(table_buf);
+    wgpuBufferRelease(params_buf);
+    wgpuBufferRelease(read_buf);
+    return ok;
+}
+
+// ============================================================================
+// state_table_lookup — dispatches account_lookup_batch from state_table.wgsl.
+// ============================================================================
+//
+// Resolves a batch of 20-byte addresses against the in-VRAM hash table,
+// writing the 104-byte AccountData for found entries and a found-flag
+// per address. Hash table layout matches state_table_insert.
+bool state_table_lookup(
+    const void* table, std::size_t capacity,
+    const uint8_t* keys, std::size_t num_lookups,
+    uint8_t* data_out,
+    uint32_t* found_out)
+{
+    if (!table || capacity == 0) return false;
+    if ((capacity & (capacity - 1)) != 0) return false;
+    if (num_lookups == 0) return true;
+    if (!keys || !data_out || !found_out) return false;
+
+    auto& eng = Engine::get();
+    if (!eng.ok()) return false;
+
+    WGPUDevice dev   = eng.device();
+    WGPUQueue  queue = eng.queue();
+
+    constexpr std::size_t kEntryBytes = 132;
+    constexpr std::size_t kKeyBytes   = 20;
+    constexpr std::size_t kKeyU32     = 5;
+    constexpr std::size_t kDataBytes  = 26 * 4;
+
+    std::vector<uint32_t> packed_keys(num_lookups * kKeyU32);
+    for (std::size_t i = 0; i < num_lookups; ++i)
+        std::memcpy(packed_keys.data() + i * kKeyU32,
+                    keys + i * kKeyBytes, kKeyBytes);
+
+    const std::size_t keys_bytes    = packed_keys.size() * sizeof(uint32_t);
+    const std::size_t table_bytes   = capacity * kEntryBytes;
+    const std::size_t results_bytes = num_lookups * kDataBytes;
+    const std::size_t found_bytes   = num_lookups * sizeof(uint32_t);
+
+    WGPUBuffer keys_buf    = make_storage_buf(dev, keys_bytes,    false);
+    WGPUBuffer table_buf   = make_storage_buf(dev, table_bytes,   false);
+    WGPUBuffer results_buf = make_storage_buf(dev, results_bytes, true);
+    WGPUBuffer found_buf   = make_storage_buf(dev, found_bytes,   true);
+    WGPUBuffer params_buf  = make_uniform_buf(dev, 16);
+    WGPUBuffer read_res    = make_staging_buf(dev, results_bytes);
+    WGPUBuffer read_found  = make_staging_buf(dev, found_bytes);
+    if (!keys_buf || !table_buf || !results_buf || !found_buf || !params_buf ||
+        !read_res || !read_found)
+    {
+        if (keys_buf)    wgpuBufferRelease(keys_buf);
+        if (table_buf)   wgpuBufferRelease(table_buf);
+        if (results_buf) wgpuBufferRelease(results_buf);
+        if (found_buf)   wgpuBufferRelease(found_buf);
+        if (params_buf)  wgpuBufferRelease(params_buf);
+        if (read_res)    wgpuBufferRelease(read_res);
+        if (read_found)  wgpuBufferRelease(read_found);
+        return false;
+    }
+
+    std::vector<uint32_t> zero(num_lookups * 26 + num_lookups, 0);
+    wgpuQueueWriteBuffer(queue, keys_buf,    0, packed_keys.data(), keys_bytes);
+    wgpuQueueWriteBuffer(queue, table_buf,   0, table, table_bytes);
+    wgpuQueueWriteBuffer(queue, results_buf, 0, zero.data(), results_bytes);
+    wgpuQueueWriteBuffer(queue, found_buf,   0, zero.data(), found_bytes);
+    uint32_t params[4] = {
+        static_cast<uint32_t>(num_lookups),
+        static_cast<uint32_t>(capacity),
+        0u, 0u };
+    wgpuQueueWriteBuffer(queue, params_buf, 0, params, sizeof(params));
+
+    WGPUBindGroupEntry look[5]{};
+    look[0].binding = 0; look[0].buffer = keys_buf;    look[0].size = keys_bytes;
+    look[1].binding = 1; look[1].buffer = table_buf;   look[1].size = table_bytes;
+    look[2].binding = 2; look[2].buffer = results_buf; look[2].size = results_bytes;
+    look[3].binding = 3; look[3].buffer = found_buf;   look[3].size = found_bytes;
+    look[4].binding = 4; look[4].buffer = params_buf;  look[4].size = 16;
+    WGPUBindGroupDescriptor bgd{};
+    bgd.layout = eng.state_lookup_bgl();
+    bgd.entryCount = 5;
+    bgd.entries = look;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(dev, &bgd);
+    if (!bg)
+    {
+        wgpuBufferRelease(keys_buf); wgpuBufferRelease(table_buf);
+        wgpuBufferRelease(results_buf); wgpuBufferRelease(found_buf);
+        wgpuBufferRelease(params_buf);
+        wgpuBufferRelease(read_res); wgpuBufferRelease(read_found);
+        return false;
+    }
+
+    WGPUCommandEncoderDescriptor ed{};
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, &ed);
+    {
+        WGPUComputePassDescriptor pd{};
+        WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pd);
+        wgpuComputePassEncoderSetPipeline(pass, eng.state_table_lookup_pipeline());
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+        const uint32_t groups = static_cast<uint32_t>((num_lookups + 63) / 64);
+        wgpuComputePassEncoderDispatchWorkgroups(pass, groups, 1, 1);
+        wgpuComputePassEncoderEnd(pass);
+        wgpuComputePassEncoderRelease(pass);
+    }
+    wgpuCommandEncoderCopyBufferToBuffer(enc, results_buf, 0, read_res,   0, results_bytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, found_buf,   0, read_found, 0, found_bytes);
+
+    WGPUCommandBufferDescriptor cbd{};
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+
+    drain(eng.instance(), dev);
+
+    bool ok = wait_map(eng.instance(), dev, read_res, WGPUMapMode_Read, 0, results_bytes);
+    if (ok)
+    {
+        const void* m = wgpuBufferGetConstMappedRange(read_res, 0, results_bytes);
+        if (m) std::memcpy(data_out, m, results_bytes);
+        else   ok = false;
+        wgpuBufferUnmap(read_res);
+    }
+    if (ok)
+    {
+        ok = wait_map(eng.instance(), dev, read_found, WGPUMapMode_Read, 0, found_bytes);
+        if (ok)
+        {
+            const void* m = wgpuBufferGetConstMappedRange(read_found, 0, found_bytes);
+            if (m) std::memcpy(found_out, m, found_bytes);
+            else   ok = false;
+            wgpuBufferUnmap(read_found);
+        }
+    }
+
+    wgpuBufferRelease(keys_buf);
+    wgpuBufferRelease(table_buf);
+    wgpuBufferRelease(results_buf);
+    wgpuBufferRelease(found_buf);
+    wgpuBufferRelease(params_buf);
+    wgpuBufferRelease(read_res);
+    wgpuBufferRelease(read_found);
+    return ok;
+}
+
 }  // namespace evm::gpu::wgpu_backend
 
 #else  // !LUX_CEVM_HAS_WGPU_RUNTIME
@@ -727,6 +1144,20 @@ bool keccak256_single(const uint8_t* /*data*/, std::size_t /*len*/,
 bool tx_validate_batch(const void* /*tx_records*/, std::size_t /*num_txs*/,
                        const void* /*acct_records*/, std::size_t /*table_size*/,
                        uint32_t* /*valid_flags*/, uint32_t* /*error_codes*/)
+{
+    return false;
+}
+
+bool state_table_insert(void* /*table*/, std::size_t /*capacity*/,
+                        const uint8_t* /*keys*/, std::size_t /*num_inserts*/,
+                        const uint8_t* /*data*/)
+{
+    return false;
+}
+
+bool state_table_lookup(const void* /*table*/, std::size_t /*capacity*/,
+                        const uint8_t* /*keys*/, std::size_t /*num_lookups*/,
+                        uint8_t* /*data_out*/, uint32_t* /*found_out*/)
 {
     return false;
 }

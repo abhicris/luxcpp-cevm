@@ -93,4 +93,35 @@ bool tx_validate_batch(
     uint32_t* valid_flags,    // num_txs entries
     uint32_t* error_codes);   // num_txs entries
 
+// ─────────────────────────────────────────────────────────────────────────
+// state_table — GPU-resident open-addressing hash table for full account
+// state. Two compute entries:
+//
+//   * account_insert_batch — insert (addr, AccountData) records into the
+//     table. Uses atomicCAS on key_valid to claim empty slots. Re-insert
+//     of an existing key updates in place.
+//   * account_lookup_batch — find data for a batch of 20-byte addresses,
+//     returns AccountData (104 B = 26 u32) + found flag per address.
+//
+// Table entry format (132 B = 33 u32):
+//   [0..4]   addr key   (5 u32 — 20-byte address, big-endian-packed-as-LE)
+//   [5]      key_valid  (1 u32 — 0 = empty, 1 = occupied)
+//   [6]      pad        (1 u32)
+//   [7..32]  AccountData (26 u32 — nonce/balance/code_hash/storage_root)
+//
+// Capacity must be a power of two. The table buffer is read+written
+// atomically by the kernel — caller must pass a pre-allocated zeroed
+// (or last-block) table buffer.
+// ─────────────────────────────────────────────────────────────────────────
+bool state_table_insert(
+    void* table,            std::size_t capacity,        // each entry 132 B
+    const uint8_t* keys,    std::size_t num_inserts,     // each key 20 B
+    const uint8_t* data);                                // each data 104 B
+
+bool state_table_lookup(
+    const void* table,      std::size_t capacity,        // each entry 132 B
+    const uint8_t* keys,    std::size_t num_lookups,     // each key 20 B
+    uint8_t* data_out,                                   // each data 104 B
+    uint32_t* found_out);                                // num_lookups entries
+
 }  // namespace evm::gpu::wgpu_backend
