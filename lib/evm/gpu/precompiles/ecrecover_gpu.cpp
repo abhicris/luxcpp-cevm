@@ -101,10 +101,25 @@ Result ecrecover_gpu(std::span<const uint8_t> input, uint64_t gas_limit)
 // backend lux-gpu would bind; binds the address only if a real GPU
 // (not CPU) is available. Backend tag from probe_gpu_backend() is
 // passed through so the dispatcher's telemetry reflects what's bound.
+//
+// Consensus gate: the Metal secp256k1 kernel under
+// luxcpp/metal/src/shaders/crypto/secp256k1.metal returns valid=true
+// with a non-byte-equal recovered address on a measurable fraction of
+// random valid signatures (caught by test/unittests/
+// precompile_residency_test.mm `ecrec.byte_equal`). Until the kernel is
+// fixed and a per-sample byte-equality KAT passes, do NOT bind GPU
+// dispatch for ECRECOVER on Metal. The CPU baseline stays canonical.
+//
+// Other backends (CUDA, WebGPU) currently have no ecrecover specializer
+// either — the public lux_gpu_ecrecover_batch falls through to the
+// canonical secp256k1 path when no vtbl slot is set. When a backend
+// lands a verified-byte-equal kernel, drop the early-return below for
+// that Backend value.
 extern "C" void evm_precompile_install_ecrecover_gpu(void* dispatcher)
 {
     using namespace evm::gpu::precompile;
     const Backend tag = probe_gpu_backend();
     if (tag == Backend::None || tag == Backend::Cpu) return;
+    if (tag == Backend::Metal) return;  // see consensus-gate comment above
     evm_precompile_set_impl(dispatcher, 0x01, &ecrecover_gpu, static_cast<int>(tag));
 }
