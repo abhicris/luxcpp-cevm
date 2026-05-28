@@ -119,26 +119,52 @@ int main()
     }
 
     // ── Verify per-tx state ────────────────────────────────────────────
+    //
+    // Asserted invariants (every one must hold to call this a real
+    // round-trip, not a "kernel didn't crash" smoke):
+    //
+    //   executed   == 1   — execute task fired and set the flag.
+    //   validated  == 1   — validate task fired AFTER execute and
+    //                       confirmed read set vs MV memory state.
+    //   status     == 0   — kernel STATUS_OK; no internal error path.
+    //   gas_used   == 21000 (intrinsic only — zero-value transfer with
+    //                       no calldata = base tx cost).
+    //   read_count == 2   — kernel performed BOTH the sender-balance
+    //                       and recipient-balance MV reads.
+    //   write_count == 2  — kernel wrote BOTH new sender and recipient
+    //                       balances into MV memory.
+    //   incarnation == 0  — no validation conflict, no re-execution.
+    //
+    // These six invariants together prove the kernel ran the full
+    // balance-transfer logic and the 2-phase host dispatch correctly
+    // converged the scheduler. Any one of them failing means the kernel
+    // either skipped a step, hit an error, or got stuck in a re-exec
+    // loop.
     int failed = 0;
     for (std::size_t i = 0; i < kN; ++i)
     {
         const bool exec_ok = states[i].executed  == 1;
         const bool val_ok  = states[i].validated == 1;
-        const bool stat_ok = states[i].status    == 0;       // OK status
-        const bool gas_ok  = results[i].gas_used == 21000;   // intrinsic only
+        const bool stat_ok = states[i].status    == 0;
+        const bool gas_ok  = results[i].gas_used == 21000;
+        const bool rc_ok   = states[i].read_count  == 2;
+        const bool wc_ok   = states[i].write_count == 2;
+        const bool inc_ok  = states[i].incarnation == 0;
 
+        const bool ok = exec_ok && val_ok && stat_ok && gas_ok &&
+                        rc_ok && wc_ok && inc_ok;
         std::printf("  tx[%zu] inc=%u val=%u exec=%u status=%u gas=%llu rcount=%u wcount=%u %s\n",
             i,
             states[i].incarnation,
             states[i].validated,
             states[i].executed,
             states[i].status,
-            (unsigned long long)states[i].gas_used,
+            (unsigned long long)results[i].gas_used,
             states[i].read_count,
             states[i].write_count,
-            (exec_ok && val_ok && stat_ok && gas_ok) ? "OK" : "FAIL");
+            ok ? "OK" : "FAIL");
 
-        if (!exec_ok || !val_ok || !stat_ok || !gas_ok) ++failed;
+        if (!ok) ++failed;
     }
 
     std::printf("\nWGSL block_stm smoke: %s (%d/%zu failed)\n",

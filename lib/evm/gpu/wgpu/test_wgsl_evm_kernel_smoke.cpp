@@ -21,14 +21,10 @@
 //   * Bytecode C — PUSH1 0x42, PUSH1 0x00, MSTORE8, PUSH1 0x01, PUSH1
 //     0x00, RETURN. Exercises MSTORE8 + memory expansion + RETURN.
 //
-// IMPORTANT: the WGSL kernel charges GAS_BASE=2 for RETURN/REVERT
-// (evm_kernel.wgsl:772-774) but the EVM Yellow Paper / cevm CPU
-// reference charges 0 — RETURN is in the "zero gas tier" and only
-// pays for memory expansion. This is a real bug in the WGSL kernel,
-// not in the host shim. For bytecode C we assert (status, output)
-// match exactly and verify gas_used is within (cpu_gas, cpu_gas+2).
-// Once the WGSL kernel is fixed to not charge GAS_BASE for RETURN,
-// the bytecode-C gas check tightens to exact equality automatically.
+// All three cases enforce EXACT byte-equality on (status, gas_used,
+// output). The earlier stray GAS_BASE=2 charge for RETURN/REVERT was
+// patched out of evm_kernel.wgsl (it was a real divergence from the
+// EVM Yellow Paper's W_zero tier — would have caused consensus split).
 //
 // SKIPs (returns 0) when wgpu-native isn't available — runtime presence
 // is an environment property, not a regression.
@@ -367,12 +363,12 @@ case_c:
         int err = run_case("C: mstore8+RETURN", code, 1000,
                            wgsl_status, wgsl_gas, wgsl_out, cpu_res);
         if (err) { ++failures; goto done; }
-        // exact_gas=false: the WGSL kernel charges GAS_BASE=2 for
-        // RETURN that the CPU reference doesn't. Tolerate +0..+2 here
-        // and tighten to exact once the kernel is patched.
+        // Exact gas — the kernel's stray RETURN GAS_BASE charge was
+        // patched out (evm_kernel.wgsl); WGSL gas must now equal CPU
+        // gas to the byte. Consensus split if it doesn't.
         failures += check_match("C: mstore8+RETURN",
                                 wgsl_status, wgsl_gas, wgsl_out,
-                                cpu_res, /*exact_gas=*/false);
+                                cpu_res, /*exact_gas=*/true);
     }
 
 done:
