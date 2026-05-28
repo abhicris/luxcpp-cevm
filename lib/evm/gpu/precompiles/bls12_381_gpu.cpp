@@ -144,7 +144,12 @@ Result bls12_pairing_gpu(std::span<const uint8_t> input, uint64_t gas_limit)
     constexpr size_t kPairSize = 384;   // EIP-2537: G1(128) + G2(256)
     if (input.size() % kPairSize != 0) return make_failure(0);
     const uint64_t k = input.size() / kPairSize;
-    const uint64_t kGas = 65000 + 43000 * k;
+    // EIP-2537 BLS12-381 PAIRING_CHECK gas: 37700 + 32600 * k (matches
+    // bls12_pairing_cpu line 134). Earlier draft used 65000 + 43000 — that
+    // overcharged ~50%; consensus split caught by precompile_test.cpp's
+    // Bls12PairingCheckG1InfG2Gen vector (gas_limit=100000 hit OOG with
+    // the wrong constants, expected gas_used=70300).
+    const uint64_t kGas = 37700 + 32600 * k;
     if (gas_limit < kGas) return make_oog();
 
     LuxGPU* gpu = gpu_handle();
