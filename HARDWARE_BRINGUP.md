@@ -15,18 +15,18 @@ cd ~/work/luxcpp/crypto && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --
 cd ~/work/luxcpp/gpu && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(sysctl -n hw.ncpu)
 sudo cmake --install build  # → /usr/local/lib/libluxgpu.dylib + headers
 
-# 3. luxcpp/metal — Metal plugin (v7 ABI)
-cd ~/work/luxcpp/metal && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(sysctl -n hw.ncpu)
-sudo cp build/libluxgpu_backend_metal.dylib /usr/local/lib/lux-gpu/
+# 3. lux-private/gpu-kernels — Metal + WebGPU plugins (v7 ABI)
+# Both plugins build as top-level subprojects of the private kernel repo.
+cd ~/work/lux-private/gpu-kernels && cmake -B build -DCMAKE_BUILD_TYPE=Release -DLUX_GPU_KERNELS_BUILD_CUDA=OFF && cmake --build build -j$(sysctl -n hw.ncpu)
+sudo cp build/metal_backend/libluxgpu_backend_metal.dylib /usr/local/lib/lux-gpu/
 sudo mkdir -p /usr/local/share/lux-gpu/metal
-sudo cp -R src/shaders/. /usr/local/share/lux-gpu/metal/   # shader-path two-level-up fix needs these
+sudo cp -R build/metal_backend/staged-shaders/. /usr/local/share/lux-gpu/metal/
 
-# 4. luxcpp/webgpu — WebGPU plugin (v7 ABI, optional on macOS)
+# 4. WebGPU plugin from the same tree (v7 ABI, optional on macOS)
 brew install wgpu-native   # adapter
-cd ~/work/luxcpp/webgpu && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(sysctl -n hw.ncpu)
-sudo cp build/libluxgpu_backend_webgpu.dylib /usr/local/lib/lux-gpu/
+sudo cp build/webgpu_backend/libluxgpu_backend_webgpu.dylib /usr/local/lib/lux-gpu/
 sudo mkdir -p /usr/local/share/lux-gpu/wgsl
-sudo cp -R ~/work/luxcpp/webgpu/kernels/wgsl/. /usr/local/share/lux-gpu/wgsl/
+sudo cp -R build/webgpu_backend/staged-shaders/. /usr/local/share/lux-gpu/wgsl/
 
 # 5. luxcpp/cevm
 cd ~/work/luxcpp/cevm && cmake -B build -DLUX_CEVM_ENABLE_WGSL=ON && cmake --build build -j$(sysctl -n hw.ncpu)
@@ -53,11 +53,11 @@ cd ~/work/luxcpp/crypto && cmake -B build && cmake --build build -j$(nproc)
 cd ~/work/luxcpp/gpu    && cmake -B build && cmake --build build -j$(nproc)
 sudo cmake --install build
 
-# 3. luxcpp/webgpu plugin (Linux/Vulkan path)
-cd ~/work/luxcpp/webgpu && cmake -B build && cmake --build build -j$(nproc)
-sudo cp build/libluxgpu_backend_webgpu.so /usr/local/lib/lux-gpu/
+# 3. lux-private/gpu-kernels — WebGPU plugin (Linux/Vulkan path)
+cd ~/work/lux-private/gpu-kernels && cmake -B build -DLUX_GPU_KERNELS_BUILD_METAL=OFF && cmake --build build -j$(nproc)
+sudo cp build/webgpu_backend/libluxgpu_backend_webgpu.so /usr/local/lib/lux-gpu/
 sudo mkdir -p /usr/local/share/lux-gpu/wgsl
-sudo cp -R kernels/wgsl/. /usr/local/share/lux-gpu/wgsl/
+sudo cp -R build/webgpu_backend/staged-shaders/. /usr/local/share/lux-gpu/wgsl/
 
 # 4. luxcpp/cevm
 cd ~/work/luxcpp/cevm && cmake -B build -DLUX_CEVM_ENABLE_WGSL=ON -DCEVM_CUDA=OFF
