@@ -19,12 +19,23 @@ std::unique_ptr<QuasarGPUEngine> create_quasar_gpu_engine_metal();
 std::unique_ptr<QuasarGPUEngine> create_quasar_gpu_engine_cuda();
 #endif
 
+#if defined(EVM_WGPU)
+std::unique_ptr<QuasarGPUEngine> create_quasar_gpu_engine_wgpu();
+#endif
+
 std::unique_ptr<QuasarGPUEngine> QuasarGPUEngine::create()
 {
 #if defined(__APPLE__)
+    // Apple silicon — Metal is the canonical macOS backend.
     return create_quasar_gpu_engine_metal();
 #elif defined(EVM_CUDA)
+    // NVIDIA — direct CUDA path (DGX Spark, etc.).
     return create_quasar_gpu_engine_cuda();
+#elif defined(EVM_WGPU)
+    // AMD Ryzen / Vulkan, generic WebGPU adapters — wgpu-native dispatch
+    // of the WGSL wave kernel. EVO-v2 falls through to here when CUDA is
+    // absent.
+    return create_quasar_gpu_engine_wgpu();
 #else
     return nullptr;
 #endif

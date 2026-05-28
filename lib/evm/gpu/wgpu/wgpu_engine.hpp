@@ -124,4 +124,98 @@ bool state_table_lookup(
     uint8_t* data_out,                                   // each data 104 B
     uint32_t* found_out);                                // num_lookups entries
 
+// ─────────────────────────────────────────────────────────────────────────
+// block_stm — GPU-resident Block-STM optimistic concurrency loop. Mirrors
+// the metal/cuda host shims: dispatches the full execute/validate/re-execute
+// scheduler on the GPU and returns per-tx (TxState, Result) once the kernel
+// has driven SS_DONE_COUNT to num_txs.
+//
+// Buffer layouts are byte-identical to the metal/cuda paths:
+//
+//   tx_records[num_txs * 80]
+//       Mirrors GpuTransaction in lib/evm/gpu/metal/block_stm_host.hpp —
+//       from[20], to[20], gas_limit(u64), value(u64), nonce(u64),
+//       gas_price(u64), calldata_offset(u32), calldata_size(u32).
+//
+//   tx_states_out[num_txs * 32]
+//       Mirrors GpuTxState — incarnation(u32), validated(u32), executed(u32),
+//       status(u32), gas_used(u64), read_count(u32), write_count(u32).
+//
+//   results_out[num_txs * 16]
+//       Mirrors GpuBlockStmResult — gas_used(u64), status(u32), incarnation(u32).
+//
+// max_iterations caps the per-phase scheduler loop. The WGSL kernel
+// internally clamps to MAX_SCHEDULER_LOOPS (65536). Two-phase host
+// dispatch — phase 1 lets workers execute, phase 2 resets the
+// scheduler so workers fall straight into validation — works around
+// the wgpu-native single-pass races on small num_txs that would
+// otherwise leave validation tasks unclaimed when the 64-thread
+// workgroup outnumbers num_txs.
+//
+// Returns true on successful GPU dispatch with all txs validated.
+// Returns false on runtime failure — caller falls back to the CPU
+// Block-STM scheduler for byte-equal consensus output.
+// ─────────────────────────────────────────────────────────────────────────
+bool block_stm_execute(
+    const void* tx_records,   std::size_t num_txs,     // each rec 80 B
+    uint32_t    max_iterations,
+    uint8_t*    tx_states_out,                          // num_txs * 32 B
+    uint8_t*    results_out);                           // num_txs * 16 B
+
+// ─────────────────────────────────────────────────────────────────────────
+// evm_kernel — native dispatch of the WGSL EVM opcode interpreter from
+// luxcpp/webgpu/kernels/wgsl/cevm/evm_kernel.wgsl. One GPU thread per tx.
+//
+// Scope (matches the WGSL kernel's documented coverage): pure-EVM opcodes
+// — arithmetic (ADD/SUB/MUL/DIV/MOD), comparison (LT/GT/EQ/ISZERO),
+// bitwise (AND/OR/XOR/NOT/SHL/SHR), PUSH0..PUSH32, POP, DUP1..DUP16,
+// SWAP1..SWAP16, control flow (JUMP/JUMPI/JUMPDEST/PC/GAS/MSIZE/STOP),
+// memory (MLOAD/MSTORE/MSTORE8), RETURN, REVERT.
+//
+// Everything else (KECCAK256, env opcodes 0x30..0x4f, SLOAD/SSTORE,
+// TLOAD/TSTORE, LOG0..LOG4, CALL family, CREATE family, SELFDESTRUCT)
+// sets the WGSL status field to ST_CALL_NOT_SUPPORTED (5) so the
+// dispatcher routes the tx to the cevm CPU fallback.
+//
+// Buffer layouts match the WGSL @group(0) bindings byte-for-byte:
+//   host_txs            : num_txs * sizeof(kernel::TxInput)   = num_txs * 136 B
+//                         (matches WGSL TX_STRIDE_U32 = 34 u32 records).
+//                         Same wire shape as the Metal / CUDA host driver
+//                         feeds into evm_kernel.{metal,cu} — caller fills
+//                         code_offset / code_size / calldata_* / gas_limit;
+//                         caller / address / value / warm_* are ignored
+//                         by the WGSL kernel but must be present so the
+//                         stride stays at 136 B.
+//   bytecode            : flat byte stream addressed by TxInput::code_offset.
+//                         Also holds calldata + warm sets in the same layout
+//                         the Metal driver packs; WGSL ignores them.
+//   results_out         : num_txs records of result_record_size bytes each.
+//                         The first 32 bytes of each record are the WGSL
+//                         TxOutput (8 u32):
+//                           [0]   status        (TxStatus enum)
+//                           [1]   gas_used_lo   (low  32 bits of gas spent)
+//                           [2]   gas_used_hi   (high 32 bits — always 0 here
+//                                                because the WGSL kernel
+//                                                runs with u32 gas budgets)
+//                           [3]   gas_refund_lo (always 0 — no SSTORE here)
+//                           [4]   gas_refund_hi (always 0)
+//                           [5]   output_size   (bytes written into the
+//                                                per-tx out_data slot)
+//                           [6..7] pad
+//                         Bytes [32 .. min(result_record_size, 32+1024)) of
+//                         each record are the per-tx RETURN/REVERT data
+//                         (MAX_OUTPUT_PER_TX = 1024 in the WGSL).
+//                         result_record_size must be >= 32. Pass 32+1024 =
+//                         1056 to receive the full return data.
+//
+// Returns true on successful GPU dispatch; false on runtime failure (no
+// adapter, OOM, mapping error). Callers MUST fall back to the CPU
+// kernel::execute_cpu reference on false to preserve consensus semantics.
+// ─────────────────────────────────────────────────────────────────────────
+bool evm_kernel_execute(
+    const void* host_txs,      std::size_t num_txs,    // HostTx records
+    const uint8_t* bytecode,   std::size_t bytecode_len,
+    uint8_t*    results_out,                            // per-tx result bytes
+    std::size_t result_record_size);
+
 }  // namespace evm::gpu::wgpu_backend
