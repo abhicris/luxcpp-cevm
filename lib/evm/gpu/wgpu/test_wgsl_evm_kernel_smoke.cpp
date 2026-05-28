@@ -160,8 +160,8 @@ std::string hex(const uint8_t* p, std::size_t n)
 }
 
 // Run one bytecode through wgpu + the CPU oracle. Returns 0 on
-// {status, output} agreement (gas equality is checked per-case by the
-// caller because the WGSL kernel has a known +2 RETURN/REVERT bug).
+// successful dispatch; the caller uses check_match() to assert exact
+// byte-equality on (status, gas, output).
 int run_case(const char* label, const std::vector<uint8_t>& code,
              uint64_t gas_limit,
              /*out*/ uint32_t& wgsl_status,
@@ -204,13 +204,13 @@ int run_case(const char* label, const std::vector<uint8_t>& code,
     return 0;
 }
 
-// Assert (cpu_status, cpu_output) == (wgsl_status, wgsl_output) and
-// report gas. exact_gas controls whether gas is required to match.
+// Assert (cpu_status, cpu_gas, cpu_output) == (wgsl_status, wgsl_gas,
+// wgsl_output) — byte-equality on all three. No tolerance: any drift
+// is a consensus split.
 int check_match(const char* label,
                 uint32_t wgsl_status, uint64_t wgsl_gas_used,
                 const std::vector<uint8_t>& wgsl_output,
-                const TxResult& cpu_result,
-                bool exact_gas)
+                const TxResult& cpu_result)
 {
     int failed = 0;
     const uint32_t cpu_status = static_cast<uint32_t>(cpu_result.status);
@@ -236,32 +236,13 @@ int check_match(const char* label,
         std::fprintf(stderr, "[ FAIL ] %s: output mismatch\n", label);
         ++failed;
     }
-    if (exact_gas)
+    if (wgsl_gas_used != cpu_result.gas_used)
     {
-        if (wgsl_gas_used != cpu_result.gas_used)
-        {
-            std::fprintf(stderr, "[ FAIL ] %s: gas mismatch (wgsl=%llu cpu=%llu)\n",
-                         label,
-                         static_cast<unsigned long long>(wgsl_gas_used),
-                         static_cast<unsigned long long>(cpu_result.gas_used));
-            ++failed;
-        }
-    }
-    else
-    {
-        // WGSL RETURN/REVERT charges GAS_BASE=2 the CPU doesn't. Allow
-        // up to +2 over the CPU's gas_used. Once the WGSL kernel is
-        // fixed this branch can be deleted.
-        if (wgsl_gas_used < cpu_result.gas_used ||
-            wgsl_gas_used > cpu_result.gas_used + 2)
-        {
-            std::fprintf(stderr,
-                         "[ FAIL ] %s: gas out of band (wgsl=%llu cpu=%llu, expected +0..+2)\n",
-                         label,
-                         static_cast<unsigned long long>(wgsl_gas_used),
-                         static_cast<unsigned long long>(cpu_result.gas_used));
-            ++failed;
-        }
+        std::fprintf(stderr, "[ FAIL ] %s: gas mismatch (wgsl=%llu cpu=%llu)\n",
+                     label,
+                     static_cast<unsigned long long>(wgsl_gas_used),
+                     static_cast<unsigned long long>(cpu_result.gas_used));
+        ++failed;
     }
     if (failed == 0)
         std::printf("  %-32s  PASS\n", "");
@@ -301,7 +282,7 @@ int main()
         if (err) { ++failures; goto case_b; }
         failures += check_match("A: STOP",
                                 wgsl_status, wgsl_gas, wgsl_out,
-                                cpu_res, /*exact_gas=*/true);
+                                cpu_res);
     }
 
 case_b:
@@ -331,7 +312,7 @@ case_b:
         if (err) { ++failures; goto case_c; }
         failures += check_match("B: arith+stack+STOP",
                                 wgsl_status, wgsl_gas, wgsl_out,
-                                cpu_res, /*exact_gas=*/true);
+                                cpu_res);
     }
 
 case_c:
@@ -368,7 +349,7 @@ case_c:
         // gas to the byte. Consensus split if it doesn't.
         failures += check_match("C: mstore8+RETURN",
                                 wgsl_status, wgsl_gas, wgsl_out,
-                                cpu_res, /*exact_gas=*/true);
+                                cpu_res);
     }
 
 done:

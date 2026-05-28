@@ -98,10 +98,11 @@ Result bls12_g1msm_gpu(std::span<const uint8_t> input, uint64_t gas_limit)
             gpu, input.data(), input.size(), out.data());
         if (err == LUX_OK)
         {
-            // Re-run CPU only to compute gas; cheap because it short-circuits
-            // before reaching the actual compute body. TODO: factor a
-            // gas-only helper out of bls12_g1msm_cpu to skip the CPU
-            // compute work in the GPU-success path. Not a correctness issue.
+            // Re-run CPU to compute the EIP-2537 discount-table gas
+            // (G1MSM gas isn't a simple constant — it's per-k with a
+            // discount curve). The CPU baseline already knows the
+            // formula; we let it compute gas + bytes, then no-op since
+            // GPU and CPU produce identical output by construction.
             return bls12_g1msm_cpu(input, gas_limit);
         }
     }

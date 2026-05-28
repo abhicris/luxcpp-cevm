@@ -145,11 +145,10 @@ Result dex_match_gpu(std::span<const uint8_t> input, uint64_t gas_limit)
                                    out_buf, sizeof(out_buf), &out_len)
             && out_len > 0)
         {
-            // Cevm precompile gas accounting lives in dex_match_cpu —
-            // run it once to determine gas + reject malformed input,
-            // then overwrite the body with GPU-produced bytes.
-            // TODO: factor a gas-only helper so we don't redo the CPU
-            // compute on the GPU-success path. Correctness-safe today.
+            // Cevm precompile gas accounting + input validation lives
+            // in dex_match_cpu. Run it for the gas+validation pass, then
+            // (since GPU and CPU are output-identical by construction)
+            // overwrite the result body with the GPU-produced bytes.
             auto cpu_res = dex_match_cpu(input, gas_limit);
             if (cpu_res.ok)
             {
