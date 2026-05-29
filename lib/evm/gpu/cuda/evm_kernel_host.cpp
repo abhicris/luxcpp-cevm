@@ -93,7 +93,9 @@ public:
         if (d_state_stor_)     cudaFree(d_state_stor_);
         if (d_code_dict_)      cudaFree(d_code_dict_);
         if (d_state_params_)   cudaFree(d_state_params_);
-        if (d_block_ctx_zero_) cudaFree(d_block_ctx_zero_);
+        if (d_block_ctx_zero_)   cudaFree(d_block_ctx_zero_);
+        if (d_transient_pool_)   cudaFree(d_transient_pool_);
+        if (d_transient_counts_) cudaFree(d_transient_counts_);
         if (stream_)           cudaStreamDestroy(stream_);
     }
 
@@ -334,28 +336,38 @@ public:
                    "H2D params");
 
         // -- Launch -----------------------------------------------------------
-        // transient/log are guarded by null checks inside the kernel; safe
-        // to pass nullptr for txs that don't touch TLOAD/TSTORE/LOG*.
+        // log_pool / log_counts: null-guarded by kernel; the LOG0..4 opcodes
+        // are no-ops when log_pool is nullptr. Safe to leave null for now.
         //
-        // block_ctx is NOT null-guarded — the kernel dereferences ctx->
-        // unconditionally inside several opcode handlers (ORIGIN, COINBASE,
-        // TIMESTAMP, NUMBER, GASLIMIT, CHAINID, BLOBHASH …). Even bytecodes
-        // that don't touch those opcodes may still hit a speculative path
-        // in the unified dispatcher that reads ctx->. Bind a single
-        // device-side zero-init BlockContext so every read produces zero
-        // (the documented "no block context plumbed yet" semantics) instead
-        // of nullptr-deref → compute-sanitizer's "Invalid __global__ read
-        // of size 8 bytes, Access to 0x0 is out of bounds" at
-        // evm_execute_kernel+0x207b0.
-        ensure_capacity(d_block_ctx_zero_, cap_block_ctx_zero_, kBlockCtxBytes);
+        // transient_pool / transient_counts: TSTORE / TLOAD use these for
+        // EIP-1153 transient storage. Kernel null-guards the assignment
+        // (line 1310-1313) but the OP_TSTORE / OP_TLOAD handlers expect a
+        // real backing slot — without it they fall through to return 0,
+        // diverging from CPU on stor_tstore_tload. Bind real per-tx slots
+        // sized like d_storage_pool_.
+        //
+        // block_ctx: NOT null-guarded — kernel dereferences ctx-> in
+        // ORIGIN / COINBASE / TIMESTAMP / NUMBER / CHAINID / BLOBHASH
+        // handlers, plus the unified dispatcher reads ctx-> speculatively
+        // even for opcodes that don't logically use it. Bind a 412-byte
+        // zero-init device buffer so every read returns zero (documented
+        // "block context not yet plumbed" semantics).
+        const size_t transient_size       = num_txs * HOST_MAX_STORAGE_PER_TX
+                                            * sizeof(StorageEntry);
+        const size_t transient_count_size = num_txs * sizeof(uint32_t);
+        ensure_capacity(d_transient_pool_,  cap_transient_pool_,  transient_size);
+        ensure_capacity(d_transient_counts_, cap_transient_counts_, transient_count_size);
+        ensure_capacity(d_block_ctx_zero_,  cap_block_ctx_zero_,  kBlockCtxBytes);
+        cuda_check(cudaMemsetAsync(d_transient_counts_, 0, transient_count_size, stream_),
+                   "memset transient_counts");
         cuda_check(cudaMemsetAsync(d_block_ctx_zero_, 0, kBlockCtxBytes, stream_),
                    "memset block_ctx_zero");
 
         cuda_check(evm_cuda_evm_execute_launch(
                        d_inputs_, d_blob_, d_outputs_, d_out_data_,
                        d_mem_pool_, d_storage_pool_, d_storage_counts_,
-                       /*transient_pool*/   nullptr,
-                       /*transient_counts*/ nullptr,
+                       d_transient_pool_,
+                       d_transient_counts_,
                        /*log_pool*/         nullptr,
                        /*log_counts*/       nullptr,
                        d_block_ctx_zero_,
@@ -452,7 +464,9 @@ private:
     // device-side BlockContext layout in evm_kernel.cu (static_assert at
     // line 735): 32+8+8+8+32+8+8+8+8+32+8*32+4+4 = 412 bytes.
     static constexpr size_t kBlockCtxBytes = 412;
-    void* d_block_ctx_zero_ = nullptr; size_t cap_block_ctx_zero_ = 0;
+    void* d_block_ctx_zero_  = nullptr; size_t cap_block_ctx_zero_  = 0;
+    void* d_transient_pool_  = nullptr; size_t cap_transient_pool_  = 0;
+    void* d_transient_counts_= nullptr; size_t cap_transient_counts_= 0;
 
     // State snapshot bound for the next dispatch. set_state_snapshot()
     // populates this; the next execute() call consumes it (packing it
