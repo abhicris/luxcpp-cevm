@@ -93,6 +93,7 @@ public:
         if (d_state_stor_)     cudaFree(d_state_stor_);
         if (d_code_dict_)      cudaFree(d_code_dict_);
         if (d_state_params_)   cudaFree(d_state_params_);
+        if (d_block_ctx_zero_) cudaFree(d_block_ctx_zero_);
         if (stream_)           cudaStreamDestroy(stream_);
     }
 
@@ -333,11 +334,23 @@ public:
                    "H2D params");
 
         // -- Launch -----------------------------------------------------------
-        // transient/log/block_ctx are not yet plumbed from the HostTransaction
-        // payload — pass nullptr (the kernel guards each access with a null
-        // check). The state-aware buffers are bound as zero stubs so the
-        // CALL trampoline takes the CallNotSupported path for code-bearing
-        // targets, matching the Metal kernel's stub behaviour.
+        // transient/log are guarded by null checks inside the kernel; safe
+        // to pass nullptr for txs that don't touch TLOAD/TSTORE/LOG*.
+        //
+        // block_ctx is NOT null-guarded — the kernel dereferences ctx->
+        // unconditionally inside several opcode handlers (ORIGIN, COINBASE,
+        // TIMESTAMP, NUMBER, GASLIMIT, CHAINID, BLOBHASH …). Even bytecodes
+        // that don't touch those opcodes may still hit a speculative path
+        // in the unified dispatcher that reads ctx->. Bind a single
+        // device-side zero-init BlockContext so every read produces zero
+        // (the documented "no block context plumbed yet" semantics) instead
+        // of nullptr-deref → compute-sanitizer's "Invalid __global__ read
+        // of size 8 bytes, Access to 0x0 is out of bounds" at
+        // evm_execute_kernel+0x207b0.
+        ensure_capacity(d_block_ctx_zero_, cap_block_ctx_zero_, kBlockCtxBytes);
+        cuda_check(cudaMemsetAsync(d_block_ctx_zero_, 0, kBlockCtxBytes, stream_),
+                   "memset block_ctx_zero");
+
         cuda_check(evm_cuda_evm_execute_launch(
                        d_inputs_, d_blob_, d_outputs_, d_out_data_,
                        d_mem_pool_, d_storage_pool_, d_storage_counts_,
@@ -345,7 +358,7 @@ public:
                        /*transient_counts*/ nullptr,
                        /*log_pool*/         nullptr,
                        /*log_counts*/       nullptr,
-                       /*block_ctx*/        nullptr,
+                       d_block_ctx_zero_,
                        d_params_,
                        d_state_acct_, d_state_stor_, d_code_dict_, d_state_params_,
                        num_txs_u32, stream_),
@@ -431,6 +444,15 @@ private:
     void* d_state_stor_     = nullptr; size_t cap_state_stor_     = 0;
     void* d_code_dict_      = nullptr; size_t cap_code_dict_      = 0;
     void* d_state_params_   = nullptr; size_t cap_state_params_   = 0;
+
+    // Device-resident zero-init BlockContext. Kernel reads ctx-> in the
+    // ORIGIN/COINBASE/TIMESTAMP/NUMBER/CHAINID/etc. handlers without a
+    // nullptr guard, so we bind a zeroed struct here whenever the host
+    // doesn't have block context to plumb. kBlockCtxBytes must match the
+    // device-side BlockContext layout in evm_kernel.cu (static_assert at
+    // line 735): 32+8+8+8+32+8+8+8+8+32+8*32+4+4 = 412 bytes.
+    static constexpr size_t kBlockCtxBytes = 412;
+    void* d_block_ctx_zero_ = nullptr; size_t cap_block_ctx_zero_ = 0;
 
     // State snapshot bound for the next dispatch. set_state_snapshot()
     // populates this; the next execute() call consumes it (packing it
