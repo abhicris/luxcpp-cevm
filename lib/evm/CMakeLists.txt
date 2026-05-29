@@ -813,6 +813,10 @@ target_link_libraries(stm-conflict-spec-test PRIVATE evm-stm)
 add_library(evm-kernel INTERFACE)
 target_include_directories(evm-kernel INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/kernel>
+    # `..` = cevm/lib/. Lets evm_kernel_host.hpp resolve
+    # <cevm_precompiles/keccak.hpp> via lib/cevm_precompiles/keccak.hpp —
+    # same trick cpu-interpreter-spec-test uses above.
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
 )
 
 # GPU EVM kernel benchmark (CPU path — always builds)
