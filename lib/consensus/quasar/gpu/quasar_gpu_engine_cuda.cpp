@@ -78,6 +78,15 @@ constexpr uint32_t kItemSizes[] = {
     sizeof(StatePage),
     sizeof(VoteIngress),
     sizeof(QuorumCert),
+    // v0.44 — five new chain-transition services (PlatformVM, XVM, AIVM,
+    // BridgeVM, MPCVM). Each ring carries ChainTransitionItem-sized records
+    // (32-byte root). The substrate doesn't process them yet (host writes
+    // the descriptor field directly); the rings exist as work-queue
+    // addresses for the per-VM ingress path landing in v0.45+. Use the
+    // smallest stable record (IngressTx envelope) so the arena layout is
+    // conservative. Matches the Metal driver's kItemSizes order.
+    sizeof(IngressTx), sizeof(IngressTx), sizeof(IngressTx),
+    sizeof(IngressTx), sizeof(IngressTx),
 };
 static_assert(sizeof(kItemSizes) / sizeof(kItemSizes[0]) == kNumServices,
               "kItemSizes must cover every ServiceId");
