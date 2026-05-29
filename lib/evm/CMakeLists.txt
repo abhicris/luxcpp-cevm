@@ -819,8 +819,22 @@ target_include_directories(evm-kernel INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
 )
 
-# GPU EVM kernel benchmark (CPU path — always builds)
+# GPU EVM kernel benchmark.
+#
+# Has a "Metal GPU not available" runtime fallback, but the
+# EvmKernelHost::create() symbol it links against is only defined in
+# evm_kernel_host.mm (APPLE-only). On non-APPLE platforms we ship a tiny
+# stub TU returning nullptr so the bench links and gracefully degrades to
+# "no GPU" at runtime. (Adding it as a sibling TU keeps the target
+# header-only-CPU path for Apple builds — APPLE picks the .mm definition
+# first via evm-kernel-metal below; this stub never wins on Mac because
+# evm-kernel-metal is linked PRIVATE just below.)
 add_executable(evm-bench-kernel gpu/kernel/bench_kernel.cpp)
+if(NOT APPLE)
+    target_sources(evm-bench-kernel PRIVATE
+        gpu/kernel/evm_kernel_host_stub.cpp
+    )
+endif()
 target_compile_features(evm-bench-kernel PRIVATE cxx_std_20)
 target_link_libraries(evm-bench-kernel PRIVATE evm-kernel)
 
