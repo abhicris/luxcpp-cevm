@@ -616,15 +616,22 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
     {
         auto r_seq   = run_one(Backend::CPU_Sequential, v);
         auto r_par   = run_one(Backend::CPU_Parallel,   v);
-        auto r_metal = run_one(Backend::GPU_Metal,      v);
 
         ASSERT_EQ(r_seq.status.size(),   1u) << v.name << " (seq)";
         ASSERT_EQ(r_par.status.size(),   1u) << v.name << " (par)";
-        ASSERT_EQ(r_metal.status.size(), 1u) << v.name << " (metal)";
 
         ++total_seq_runs;
         ++total_par_runs;
+
+#ifdef __APPLE__
+        // Metal kernel is Apple-only. On Linux/CUDA hosts the run_metal
+        // dispatcher correctly returns make_error_result() (no Metal
+        // driver, no host fallback), which is not a parity divergence —
+        // it's an absent backend. Skip the Metal arm entirely off-Apple.
+        auto r_metal = run_one(Backend::GPU_Metal, v);
+        ASSERT_EQ(r_metal.status.size(), 1u) << v.name << " (metal)";
         ++total_metal_runs;
+#endif
 
 #ifdef EVM_CUDA
         auto r_cuda = run_one(Backend::GPU_CUDA, v);
@@ -647,6 +654,7 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                 ADD_FAILURE() << v.name << ": CPU seq vs par diverge";
                 ok = false;
             }
+#ifdef __APPLE__
             if (r_seq.status[0]   != r_metal.status[0] ||
                 r_seq.gas_used[0] != r_metal.gas_used[0] ||
                 r_seq.output[0]   != r_metal.output[0])
@@ -660,12 +668,19 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                               << " metal.out=0x" << hex(r_metal.output[0]);
                 ok = false;
             }
+#endif
 #ifdef EVM_CUDA
             if (r_seq.status[0]   != r_cuda.status[0] ||
                 r_seq.gas_used[0] != r_cuda.gas_used[0] ||
                 r_seq.output[0]   != r_cuda.output[0])
             {
-                ADD_FAILURE() << v.name << ": CPU vs CUDA diverge";
+                ADD_FAILURE() << v.name << ": CPU vs CUDA diverge"
+                              << "  cpu.gas=" << r_seq.gas_used[0]
+                              << " cuda.gas=" << r_cuda.gas_used[0]
+                              << " cpu.status=" << static_cast<uint32_t>(r_seq.status[0])
+                              << " cuda.status=" << static_cast<uint32_t>(r_cuda.status[0])
+                              << " cpu.out=0x" << hex(r_seq.output[0])
+                              << " cuda.out=0x" << hex(r_cuda.output[0]);
                 ok = false;
             }
 #endif
@@ -681,12 +696,14 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                 ADD_FAILURE() << v.name << ": CPU seq vs par status/output diverge";
                 ok = false;
             }
+#ifdef __APPLE__
             if (r_seq.status[0] != r_metal.status[0] ||
                 r_seq.output[0] != r_metal.output[0])
             {
                 ADD_FAILURE() << v.name << ": CPU vs Metal status/output diverge";
                 ok = false;
             }
+#endif
 #ifdef EVM_CUDA
             if (r_seq.status[0] != r_cuda.status[0] ||
                 r_seq.output[0] != r_cuda.output[0])
@@ -695,6 +712,7 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                 ok = false;
             }
 #endif
+#ifdef __APPLE__
             // Documented: gas may differ. Catch the case where it
             // unexpectedly converges (good news — promote to Agree).
             if (r_seq.gas_used[0] == r_metal.gas_used[0] && ok)
@@ -704,6 +722,7 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                             v.name,
                             static_cast<unsigned long long>(r_seq.gas_used[0]));
             }
+#endif
             if (ok) ++gasonly_ok; else ++gasonly_fail;
             break;
         }
@@ -727,6 +746,7 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                     << ": CPU now succeeds — promote to Expectation::Agree";
                 ok = false;
             }
+#ifdef __APPLE__
             // Metal must succeed. If it fails, that's a regression.
             if (r_metal.status[0] != TxStatus::Return)
             {
@@ -734,12 +754,15 @@ TEST(Parity, AllBackendsAgreeOnEveryVector)
                     << ": Metal regressed (status=" << static_cast<uint32_t>(r_metal.status[0]) << ")";
                 ok = false;
             }
+#endif
 #ifdef EVM_CUDA
             if (r_cuda.status[0] != TxStatus::Return)
             {
                 ADD_FAILURE() << v.name << ": CUDA regressed";
                 ok = false;
             }
+#endif
+#if defined(__APPLE__) && defined(EVM_CUDA)
             // Metal and CUDA must agree (both GPU kernels).
             if (r_metal.gas_used[0] != r_cuda.gas_used[0] ||
                 r_metal.output[0]   != r_cuda.output[0])
