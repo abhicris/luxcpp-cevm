@@ -169,8 +169,26 @@ if(NOT LUX_CEVM_KERNEL_DIR_METAL)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../../metal/src/shaders/cevm")
 endif()
 if(NOT LUX_CEVM_KERNEL_DIR_CUDA)
-    set(LUX_CEVM_KERNEL_DIR_CUDA
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../../cuda/kernels/cevm")
+    # Canonical home as of 2026-05-28: lux-private/gpu-kernels/kernels/cevm/cuda/.
+    # Falls back to the legacy luxcpp/cuda/ path for builds that still ship the
+    # archived tree alongside luxcpp/cevm.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../lux-private/gpu-kernels/kernels/cevm/cuda/evm_kernel.cu")
+        set(LUX_CEVM_KERNEL_DIR_CUDA
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../../lux-private/gpu-kernels/kernels/cevm/cuda")
+    else()
+        set(LUX_CEVM_KERNEL_DIR_CUDA
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../cuda/kernels/cevm")
+    endif()
+endif()
+# Quasar wave kernel canonical home: lux-private/gpu-kernels/kernels/cevm/quasar/cuda/
+if(NOT LUX_CEVM_QUASAR_KERNEL_DIR_CUDA)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../lux-private/gpu-kernels/kernels/cevm/quasar/cuda/quasar_wave.cu")
+        set(LUX_CEVM_QUASAR_KERNEL_DIR_CUDA
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../../lux-private/gpu-kernels/kernels/cevm/quasar/cuda")
+    else()
+        set(LUX_CEVM_QUASAR_KERNEL_DIR_CUDA
+            "${LUX_CEVM_KERNEL_DIR_CUDA}/quasar")
+    endif()
 endif()
 if(NOT LUX_CEVM_KERNEL_DIR_WGSL)
     set(LUX_CEVM_KERNEL_DIR_WGSL
@@ -230,7 +248,7 @@ if(CEVM_CUDA)
         # QuasarGPU CUDA backend. Wave kernel canonical home is
         # luxcpp/cuda/kernels/cevm/quasar/; engine_cuda.cpp stays in
         # cevm/lib/consensus/quasar/gpu/ (host glue).
-        ${LUX_CEVM_KERNEL_DIR_CUDA}/quasar/quasar_wave.cu
+        ${LUX_CEVM_QUASAR_KERNEL_DIR_CUDA}/quasar_wave.cu
         ${CMAKE_CURRENT_SOURCE_DIR}/../consensus/quasar/gpu/quasar_gpu_engine_cuda.cpp
     )
     # On non-Apple CUDA-only builds, evm-kernel-metal is not built, so the
@@ -831,9 +849,25 @@ target_include_directories(evm-kernel INTERFACE
 # evm-kernel-metal is linked PRIVATE just below.)
 add_executable(evm-bench-kernel gpu/kernel/bench_kernel.cpp)
 if(NOT APPLE)
-    target_sources(evm-bench-kernel PRIVATE
-        gpu/kernel/evm_kernel_host_stub.cpp
-    )
+    if(CEVM_CUDA)
+        # CUDA-backed Linux build: ship the real EvmKernelHost wired to
+        # cuda::EvmKernel + cuda::KeccakHasher. This replaces the nullptr
+        # stub for benchmarks that want to exercise the GPU EVM kernel on
+        # NVIDIA. The bench gracefully degrades to "Metal GPU not available"
+        # at runtime if no CUDA device is present (cuda::EvmKernel::create()
+        # returns nullptr → our factory returns nullptr → bench prints the
+        # diagnostic and falls through to CPU-only timing).
+        target_sources(evm-bench-kernel PRIVATE
+            gpu/kernel/evm_kernel_host_cuda.cpp
+        )
+        target_link_libraries(evm-bench-kernel PRIVATE evm-cuda)
+    else()
+        # No GPU backend wired in — bench reports "Metal GPU not available"
+        # via the nullptr stub and runs CPU-only.
+        target_sources(evm-bench-kernel PRIVATE
+            gpu/kernel/evm_kernel_host_stub.cpp
+        )
+    endif()
 endif()
 target_compile_features(evm-bench-kernel PRIVATE cxx_std_20)
 target_link_libraries(evm-bench-kernel PRIVATE evm-kernel)
