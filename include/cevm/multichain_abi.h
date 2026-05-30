@@ -3,7 +3,8 @@
 //
 // Public ABI for the cross-chain in-VRAM block builder.
 //
-// The implementation is proprietary (lives in lux-private/luxcpp-multichain).
+// The implementation is proprietary; it lives at
+// https://github.com/lux-private/luxcpp-multichain (private repo).
 // This header is the *only* thing public callers depend on. Wire-stable —
 // every struct has explicit padding + a compile-time size assert. ABI
 // version baked in CEVM_MC_ABI; the implementation rejects mismatched
