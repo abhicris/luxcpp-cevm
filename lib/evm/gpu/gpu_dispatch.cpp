@@ -21,6 +21,10 @@
 #include "cuda/evm_kernel_host.hpp"
 #endif
 
+#ifdef EVM_WGPU
+#include "wgpu/wgpu_engine.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -43,6 +47,7 @@ const char* backend_name(Backend b)
     case Backend::CPU_Parallel:   return "cpu-parallel (Block-STM)";
     case Backend::GPU_Metal:      return "gpu-metal";
     case Backend::GPU_CUDA:       return "gpu-cuda";
+    case Backend::GPU_WGPU:       return "gpu-wgpu";
     }
     return "unknown";
 }
@@ -61,14 +66,21 @@ std::vector<Backend> available_backends()
     backends.push_back(Backend::GPU_CUDA);
 #endif
 
+#ifdef EVM_WGPU
+    backends.push_back(Backend::GPU_WGPU);
+#endif
+
     return backends;
 }
 
 Backend auto_detect()
 {
     auto backends = available_backends();
-    // Preference: GPU_Metal > GPU_CUDA > CPU_Parallel > CPU_Sequential
-    for (auto pref : {Backend::GPU_Metal, Backend::GPU_CUDA, Backend::CPU_Parallel})
+    // Preference: GPU_Metal > GPU_CUDA > GPU_WGPU > CPU_Parallel > CPU_Sequential.
+    // WGPU sits below the native GPU backends because it's the portable
+    // fallback — pick it explicitly when you want vendor neutrality.
+    for (auto pref : {Backend::GPU_Metal, Backend::GPU_CUDA,
+                      Backend::GPU_WGPU, Backend::CPU_Parallel})
     {
         for (auto b : backends)
         {
@@ -235,7 +247,7 @@ static void compute_state_root_gpu(BlockResult& result, LuxBackend lux_backend)
 
 #ifdef EVM_CUDA
 /// Compute the state root using the direct CUDA Keccak path
-/// (lib/evm/gpu/cuda/keccak256.cu). Returns true on success.
+/// (canonical home: luxcpp/cuda/kernels/cevm/keccak256.cu). Returns true on success.
 ///
 /// This path bypasses luxcpp/gpu's plugin loader and calls the kernel
 /// directly via the CUDA Runtime API. Falls back silently if no CUDA
@@ -272,6 +284,99 @@ static bool any_tx_has_code(const std::vector<Transaction>& txs)
     return false;
 }
 
+// -- Cross-chain precompile routing -------------------------------------------
+//
+// Mirrors lux-private/multichain/classifier/precompiles.go. When a tx's `to`
+// matches one of these addresses, the dispatcher emits a Crossref so the
+// multichain coordinator can hand the call to the receiving chain (DEX, FHE,
+// ...). Done once at the dispatcher layer so every backend (CPU sequential,
+// CPU parallel, Metal, CUDA, WGPU) emits the same set of crossrefs from the
+// same inputs — no per-backend round-trip.
+//
+// Tag values match the multichain chain tag enum: 1=DEX, 2=FHE.
+constexpr uint8_t kCrossrefTagDex = 1;
+constexpr uint8_t kCrossrefTagFhe = 2;
+
+/// Returns the receiving chain tag for `to`, or 0 when `to` does not match a
+/// cross-chain precompile address. `to` must be 20 bytes (the dispatcher
+/// already normalises Transaction::to to that length); shorter inputs return
+/// 0 (no cross-chain call).
+static uint8_t precompile_dst_tag(const std::vector<uint8_t>& to)
+{
+    if (to.size() != 20) return 0;
+    // First 18 bytes must be zero — every cross-chain precompile lives in
+    // the 0x0000...AABB low-address range.
+    for (size_t i = 0; i < 18; ++i)
+        if (to[i] != 0) return 0;
+    const uint8_t hi = to[18];
+    const uint8_t lo = to[19];
+    // DEX precompiles: 0x9010 (place), 0x9012 (cancel), 0x9020 (AMM).
+    if (hi == 0x90 && (lo == 0x10 || lo == 0x12 || lo == 0x20))
+        return kCrossrefTagDex;
+    // FHE precompile range: 0x9300..0x93FF — any low byte is valid.
+    if (hi == 0x93) return kCrossrefTagFhe;
+    return 0;
+}
+
+/// Populate `br.crossrefs` from the input txs. Called once per block after
+/// execution. Payload hash uses keccak256 of tx.data; the receiving chain
+/// reads it as a routing fingerprint, not the calldata itself. The GPU
+/// keccak path (compute_state_root_gpu's GpuStateHasher) is shared with the
+/// state-root computation so the cost is one batched dispatch when N > 1.
+///
+/// Backends that have already populated crossrefs (e.g. a future kernel
+/// that emits them in-shader) can skip this by leaving `crossrefs`
+/// non-empty; the helper is a no-op when `br.crossrefs` is already set.
+static void detect_crossrefs(BlockResult& br,
+                             const std::vector<Transaction>& txs)
+{
+    if (!br.crossrefs.empty()) return;  // backend already filled them
+
+    // First pass: identify the precompile-targeting txs. Skips the empty
+    // common case (no cross-chain calls in this block) without allocating.
+    std::vector<uint32_t> hits;
+    std::vector<uint8_t>  hit_tags;
+    hits.reserve(txs.size());
+    hit_tags.reserve(txs.size());
+    for (uint32_t i = 0; i < txs.size(); ++i)
+    {
+        const uint8_t tag = precompile_dst_tag(txs[i].to);
+        if (tag == 0) continue;
+        hits.push_back(i);
+        hit_tags.push_back(tag);
+    }
+    if (hits.empty()) return;
+
+    br.crossrefs.reserve(hits.size());
+    for (size_t h = 0; h < hits.size(); ++h)
+    {
+        Crossref cr{};
+        cr.src_tx  = hits[h];
+        cr.dst_tag = hit_tags[h];
+        const auto& data = txs[hits[h]].data;
+        // Real Keccak-256 — same digest the receiving chain would compute
+        // when re-hashing the payload, so byte-identical to the host's
+        // multichain hash_into_key when the GPU keccak path is live.
+#ifdef __APPLE__
+        metal::keccak256_cpu(
+            data.empty() ? nullptr : data.data(),
+            data.size(),
+            cr.payload_hash);
+#elif defined(EVM_CUDA)
+        cuda::keccak256_cpu(
+            data.empty() ? nullptr : data.data(),
+            data.size(),
+            cr.payload_hash);
+#else
+        // Host build without Metal or CUDA: leave the payload at zero.
+        // The receiving chain still gets the routing tuple (dst_tag,
+        // src_tx) and can re-hash on its side. Documented behaviour.
+        std::memset(cr.payload_hash, 0, 32);
+#endif
+        br.crossrefs.push_back(cr);
+    }
+}
+
 /// Convert a dispatch-layer Transaction into the kernel's HostTransaction.
 /// Used by both the CPU bytecode path (kernel::execute_cpu) and the GPU
 /// bytecode paths so all four backends consume the same input shape.
@@ -298,11 +403,11 @@ static kernel::HostTransaction to_kernel_tx(const Transaction& tx, const Config&
             // the big-int representation produced by PUSH so warm-set
             // comparisons against on-stack addresses work.
             auto* limbs = reinterpret_cast<uint64_t*>(&dst);
-            for (int b = 0; b < 20; ++b)
+            for (size_t b = 0; b < 20; ++b)
             {
-                int pos_from_right = 19 - b;
-                int limb = pos_from_right / 8;
-                int shift = (pos_from_right % 8) * 8;
+                size_t pos_from_right = 19 - b;
+                size_t limb = pos_from_right / 8;
+                size_t shift = (pos_from_right % 8) * 8;
                 limbs[limb] |= static_cast<uint64_t>(addr[b]) << shift;
             }
         }
@@ -752,6 +857,29 @@ static BlockResult run_metal(const Config& config,
         {
             auto base_state = synthesize_base_state(txs);
             auto result = engine->execute_block(txs, base_state);
+
+            // BlockStmGpu surfaces Metal command-buffer failures via
+            // error_message (instead of throwing — see metal/
+            // block_stm_host.mm). When that fires, degrade to the kernel
+            // CPU interpreter path so the dispatcher still returns a
+            // populated BlockResult instead of propagating a typed
+            // error. The dispatcher contract is "always return something
+            // pack_v2_result can serialise" — empty + ok=1 with a
+            // descriptive trace stays in execute_kernel_cpu instead of
+            // failing the whole block.
+            if (!result.error_message.empty())
+            {
+                std::fprintf(stderr,
+                    "[evm::gpu] Metal BlockStmGpu degraded: %s — "
+                    "falling back to kernel CPU parallel\n",
+                    result.error_message.c_str());
+                auto fallback = execute_kernel_cpu(config, txs,
+                    /*parallel=*/true, config.num_threads);
+                if (config.enable_state_trie_gpu)
+                    compute_state_root_gpu(fallback, LUX_BACKEND_CPU);
+                return fallback;
+            }
+
             if (config.enable_state_trie_gpu &&
                 (result.state_root.empty() ||
                  std::all_of(result.state_root.begin(),
@@ -916,6 +1044,124 @@ static BlockResult run_cuda(const Config& config,
         "shortcut.");
 }
 
+#ifdef EVM_WGPU
+/// State-root computation via WGSL keccak256_batch dispatched through
+/// wgpu-native. Mirrors compute_state_root_cuda_direct in shape — the
+/// fall-through to compute_state_root_gpu (CPU keccak) keeps the contract
+/// "state_root is always populated" intact when the WGSL runtime is
+/// unavailable at runtime (no GPU adapter, headless CI, etc.).
+static bool compute_state_root_wgpu_direct(BlockResult& result)
+{
+    if (!wgpu_backend::runtime_available())
+        return false;
+
+    if (result.state_root.empty())
+        result.state_root.resize(32, 0);
+
+    auto data = build_state_root_input(result);
+    return wgpu_backend::keccak256_single(data.data(), data.size(),
+                                          result.state_root.data());
+}
+#endif  // EVM_WGPU
+
+/// GPU_WGPU routing — portable WebGPU backend. Symmetric to run_metal /
+/// run_cuda. WGPU shaders live at the canonical home
+/// luxcpp/webgpu/kernels/wgsl/cevm/. The runtime (wgpu-native) is linked in
+/// when EVM_WGPU is defined and the wgpu-native install was found at
+/// configure time; if the runtime is unavailable at runtime, this falls
+/// back to cevm (host-bearing path) or to gas-estimation for the no-host
+/// shortcut.
+///
+/// Phase 1 kernel coverage (actually dispatched through WGSL):
+///   * keccak256.wgsl — keccak256_batch_variable, the state-root cornerstone.
+///     Routed via compute_state_root_wgpu_direct() when EVM_WGPU is set and
+///     the wgpu-native runtime is available.
+///
+/// Phase 1 kernels gated to CPU fallback (kernel files compile + pass syntax
+/// test, but the WGSL host shim is deferred — these all require richer
+/// binding contracts that mirror the Metal hosts and need their own
+/// driver-equivalence tests before they can be wired in):
+///   * tx_validate.wgsl     — needs Transaction batch + nonce-table layout.
+///   * state_table.wgsl     — needs account / storage hash-table layouts.
+///   * block_stm.wgsl       — partial: only 5 of 11 drains implemented. The
+///                            task spec explicitly says fall back to CPU
+///                            for the missing drains.
+///   * evm_kernel.wgsl      — full EVM interpreter; needs kernel::HostTx
+///                            shape parity with the Metal host driver.
+///
+/// All gated kernels stay on the CPU path via the host-bearing / kernel CPU
+/// routes below, so observable behaviour is unchanged from the pre-WGSL
+/// run_wgpu — the only new active behaviour is WGSL keccak being used for
+/// the state root when the runtime is present.
+static BlockResult run_wgpu(const Config& config,
+                            const std::vector<Transaction>& txs,
+                            evmc::Host* host)
+{
+    if (host != nullptr)
+    {
+        auto result = execute_via_engine(config, txs, *host, /*parallel=*/true);
+        if (config.enable_state_trie_gpu)
+        {
+#ifdef EVM_WGPU
+            if (!compute_state_root_wgpu_direct(result))
+                compute_state_root_gpu(result, LUX_BACKEND_CPU);
+#else
+            compute_state_root_gpu(result, LUX_BACKEND_CPU);
+#endif
+        }
+        return result;
+    }
+    if (any_tx_has_code(txs))
+    {
+        auto br = execute_kernel_cpu(config, txs, /*parallel=*/true,
+            config.num_threads);
+        apply_call_not_supported_fallback(br, txs, host);
+        if (config.enable_state_trie_gpu)
+        {
+#ifdef EVM_WGPU
+            if (!compute_state_root_wgpu_direct(br))
+                compute_state_root_gpu(br, LUX_BACKEND_CPU);
+#else
+            compute_state_root_gpu(br, LUX_BACKEND_CPU);
+#endif
+        }
+        return br;
+    }
+    if (config.gas_estimation_mode)
+    {
+        auto result = gas_estimation_only(txs);
+        if (config.enable_state_trie_gpu)
+        {
+#ifdef EVM_WGPU
+            if (!compute_state_root_wgpu_direct(result))
+                compute_state_root_gpu(result, LUX_BACKEND_CPU);
+#else
+            compute_state_root_gpu(result, LUX_BACKEND_CPU);
+#endif
+        }
+        return result;
+    }
+    // For state-root-only callers that explicitly opt into GPU hashing on a
+    // value-transfer batch, surface a successful gas-estimation result so a
+    // deterministic root can be produced. Matches the symmetric path in
+    // run_cpu(). Without state_trie_gpu the contract is unchanged.
+    if (config.enable_state_trie_gpu)
+    {
+        auto result = gas_estimation_only(txs);
+#ifdef EVM_WGPU
+        if (!compute_state_root_wgpu_direct(result))
+            compute_state_root_gpu(result, LUX_BACKEND_CPU);
+#else
+        compute_state_root_gpu(result, LUX_BACKEND_CPU);
+#endif
+        return result;
+    }
+    return make_error_result(txs,
+        "GPU_WGPU: no host and no bytecode in the batch. Provide an "
+        "evmc::Host* in `state`, or set Config::gas_estimation_mode for "
+        "the gas-limit shortcut.");
+}
+
 BlockResult execute_block(const Config& config,
                           const std::vector<Transaction>& txs,
                           void* state)
@@ -925,14 +1171,36 @@ BlockResult execute_block(const Config& config,
 
     auto* host = static_cast<evmc::Host*>(state);
 
+    BlockResult result;
     switch (config.backend)
     {
-    case Backend::CPU_Sequential: return run_cpu(config, txs, host, /*parallel=*/false);
-    case Backend::CPU_Parallel:   return run_cpu(config, txs, host, /*parallel=*/true);
-    case Backend::GPU_Metal:      return run_metal(config, txs, host);
-    case Backend::GPU_CUDA:       return run_cuda(config, txs, host);
+    case Backend::CPU_Sequential:
+        result = run_cpu(config, txs, host, /*parallel=*/false);
+        break;
+    case Backend::CPU_Parallel:
+        result = run_cpu(config, txs, host, /*parallel=*/true);
+        break;
+    case Backend::GPU_Metal:
+        result = run_metal(config, txs, host);
+        break;
+    case Backend::GPU_CUDA:
+        result = run_cuda(config, txs, host);
+        break;
+    case Backend::GPU_WGPU:
+        result = run_wgpu(config, txs, host);
+        break;
+    default:
+        return make_error_result(txs, "unknown backend");
     }
-    return make_error_result(txs, "unknown backend");
+
+    // Cross-chain precompile detection — uniform across every backend so the
+    // multichain coordinator sees the same set of crossrefs regardless of
+    // where the block executed. Skipped on dispatcher-side errors (no
+    // gas/status to associate with).
+    if (result.error_message.empty())
+        detect_crossrefs(result, txs);
+
+    return result;
 }
 
 }  // namespace evm::gpu

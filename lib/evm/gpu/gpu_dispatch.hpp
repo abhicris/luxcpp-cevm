@@ -34,6 +34,7 @@ enum class Backend : uint8_t
     CPU_Parallel = 1,    ///< Block-STM with N worker threads
     GPU_Metal = 2,       ///< Apple Metal compute shaders
     GPU_CUDA = 3,        ///< NVIDIA CUDA kernels
+    GPU_WGPU = 4,        ///< WebGPU / wgpu-native (portable)
 };
 
 /// Block-level context shared by every tx in a block. Field layout matches
@@ -151,6 +152,25 @@ enum class TxStatus : uint32_t
     CallNotSupported = 5,
 };
 
+/// A cross-chain reference emitted by the dispatcher when a tx's `to`
+/// matches a registered cross-chain precompile address. Layout matches the
+/// C wire shape `crossref_*` fields on CGpuBlockResultV2 1:1 so the bridge
+/// can splat directly into the per-array C buffers in pack_v2_result.
+///
+/// `dst_tag` enumerates the receiving chain (see go_bridge.h):
+///   1 = DEX (precompiles 0x9010, 0x9012, 0x9020)
+///   2 = FHE (precompiles 0x9300..0x93FF)
+/// `payload_hash` is the Keccak-256 of the tx's calldata. The receiving
+/// chain reads it from its inbound CrossRef ring; it carries the routing
+/// fingerprint, not the calldata itself.
+/// `src_tx` is the 0-based index into the block of the emitting tx.
+struct Crossref
+{
+    uint8_t  dst_tag;
+    uint8_t  payload_hash[32];
+    uint32_t src_tx;
+};
+
 /// Result of executing a block of transactions.
 struct BlockResult
 {
@@ -171,6 +191,13 @@ struct BlockResult
     /// the dispatcher re-ran on CPU cevm. Zero means the GPU executed every
     /// tx end-to-end. Non-zero is informational, not an error.
     uint32_t gpu_fallback_count = 0;
+
+    /// Cross-chain references emitted by the dispatcher. Populated when a
+    /// tx's `to` is one of the registered cross-chain precompile addresses;
+    /// the multichain coordinator drains these to route outbound CrossRefs
+    /// to their target chain (DEX, FHE, etc.). Empty for blocks that
+    /// touched no cross-chain precompiles.
+    std::vector<Crossref> crossrefs;
 
     /// Set when the dispatcher itself bails out (no backend can run the
     /// requested combination of flags + inputs). When non-empty, every entry

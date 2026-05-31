@@ -95,6 +95,45 @@ static void pack_v2_result(const evm::gpu::BlockResult& result,
             cresult.status[i] = EVM_GPU_TX_OK;
         }
     }
+
+    // ABI v7 — cross-chain reference tuples. Allocated only when the
+    // dispatcher detected at least one cross-chain precompile target;
+    // an empty crossrefs vector leaves the pointer fields NULL and the
+    // count at zero, which is the documented "no cross-chain calls"
+    // wire shape that older v6-aware callers also see (they read 0).
+    const uint32_t num_crefs = static_cast<uint32_t>(result.crossrefs.size());
+    if (num_crefs > 0) {
+        cresult.crossref_dst_tags =
+            static_cast<uint8_t*>(std::malloc(num_crefs * sizeof(uint8_t)));
+        cresult.crossref_payload_hash =
+            static_cast<uint8_t*>(std::malloc(num_crefs * 32u));
+        cresult.crossref_src_tx =
+            static_cast<uint32_t*>(std::malloc(num_crefs * sizeof(uint32_t)));
+        if (cresult.crossref_dst_tags == nullptr ||
+            cresult.crossref_payload_hash == nullptr ||
+            cresult.crossref_src_tx == nullptr) {
+            // Allocation failure: free anything we partially obtained so
+            // gpu_free_result_v2 stays a no-op on NULL fields. Mark the
+            // result as not-ok to surface the error path to Go callers
+            // — matches the gas_used/status allocation failure handling.
+            std::free(cresult.crossref_dst_tags);
+            std::free(cresult.crossref_payload_hash);
+            std::free(cresult.crossref_src_tx);
+            cresult.crossref_dst_tags     = nullptr;
+            cresult.crossref_payload_hash = nullptr;
+            cresult.crossref_src_tx       = nullptr;
+            cresult.num_crossrefs         = 0;
+            cresult.ok                    = 0;
+            return;
+        }
+        for (uint32_t i = 0; i < num_crefs; ++i) {
+            cresult.crossref_dst_tags[i] = result.crossrefs[i].dst_tag;
+            std::memcpy(cresult.crossref_payload_hash + i * 32u,
+                        result.crossrefs[i].payload_hash, 32u);
+            cresult.crossref_src_tx[i] = result.crossrefs[i].src_tx;
+        }
+        cresult.num_crossrefs = num_crefs;
+    }
 }
 
 CGpuBlockResultV2 gpu_execute_block_v4(
@@ -165,6 +204,22 @@ void gpu_free_result_v2(CGpuBlockResultV2* result) {
         std::free(result->status);
         result->status = nullptr;
     }
+    // ABI v7 — crossref arrays. All allocated together; free is unconditional
+    // per-pointer because old (pre-v7) callers might zero-init the struct and
+    // pass it through, leaving these NULL — std::free(nullptr) is well-defined.
+    if (result->crossref_dst_tags != nullptr) {
+        std::free(result->crossref_dst_tags);
+        result->crossref_dst_tags = nullptr;
+    }
+    if (result->crossref_payload_hash != nullptr) {
+        std::free(result->crossref_payload_hash);
+        result->crossref_payload_hash = nullptr;
+    }
+    if (result->crossref_src_tx != nullptr) {
+        std::free(result->crossref_src_tx);
+        result->crossref_src_tx = nullptr;
+    }
+    result->num_crossrefs = 0;
 }
 
 uint8_t gpu_auto_detect_backend(void) {

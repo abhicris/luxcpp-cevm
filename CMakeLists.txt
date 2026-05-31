@@ -305,6 +305,11 @@ set(_lux_cevm_extra_libs
     precompile-service
     cevm_precompiles
     cevm_bls_kzg_canonical_cpu
+    # evm-wgpu is needed at link time whenever evm-gpu was compiled with
+    # EVM_WGPU (LUX_CEVM_ENABLE_WGSL=ON): gpu_dispatch.cpp references
+    # wgpu_backend::runtime_available / keccak256_single from evm-wgpu.
+    # The foreach below skips it silently when the target wasn't built.
+    evm-wgpu
 )
 set(LUX_CEVM_LIBS "-levm")
 foreach(_lib IN LISTS _lux_cevm_extra_libs)

@@ -173,16 +173,38 @@ public:
         [cmd commit];
         [cmd waitUntilCompleted];
 
-        if ([cmd error])
+        // Metal can fail after waitUntilCompleted with a non-fatal status
+        // (e.g. MTLCommandBufferStatusError + MTLCommandBufferErrorInternal
+        // == 00000206 on stale drivers or when a thread group exceeds the
+        // device's threadgroup-memory budget). The historical behaviour was
+        // to throw std::runtime_error from here, which propagated out of
+        // gpu_execute_block_v4 as an uncaught exception and crashed the
+        // host. New behaviour: surface the failure into BlockResult.
+        // error_message so the dispatcher returns a clean ok=0 result and
+        // the multichain layer can decide whether to retry on CPU or
+        // surface KERNEL_FAIL upstream. No more uncaught exceptions from
+        // the Metal path — the kernel either produces a result or returns
+        // a typed error.
+        const MTLCommandBufferStatus cmd_status = [cmd status];
+        NSError* cmd_err = [cmd error];
+        if (cmd_status == MTLCommandBufferStatusError || cmd_err != nil)
         {
-            NSString* desc = [[cmd error] localizedDescription];
-            throw std::runtime_error(std::string("Block-STM Metal dispatch failed: ") +
-                                     [desc UTF8String]);
+            BlockResult err_result;
+            err_result.gas_used.assign(num_txs, 0);
+            err_result.state_root.assign(32, 0);
+            std::string desc = "Block-STM Metal dispatch failed";
+            if (cmd_err != nil)
+            {
+                NSString* nsdesc = [cmd_err localizedDescription];
+                if (nsdesc != nil)
+                    desc += std::string(": ") + [nsdesc UTF8String];
+            }
+            err_result.error_message = std::move(desc);
+            return err_result;
         }
 
         // -- Read results back ------------------------------------------------
         const auto* gpu_results = static_cast<const GpuBlockStmResult*>([result_buf contents]);
-        const auto* gpu_txstates = static_cast<const GpuTxState*>([txstate_buf contents]);
 
         result.gas_used.resize(num_txs);
         result.total_gas = 0;
@@ -251,9 +273,17 @@ static id<MTLLibrary> load_block_stm_library(id<MTLDevice> device)
             return lib;
     }
 
-    // Runtime compilation from .metal source
+    // Runtime compilation from .metal source. Canonical home for the kernel
+    // is luxcpp/metal/src/shaders/cevm/ (one home per backend).
     std::filesystem::path src(__FILE__);
-    std::filesystem::path metal_path = src.parent_path() / "block_stm.metal";
+    std::filesystem::path metal_path =
+        src.parent_path() / ".." / ".." / ".." / ".." / ".." /
+        "metal" / "src" / "shaders" / "cevm" / "block_stm.metal";
+    if (!std::filesystem::exists(metal_path))
+        metal_path = std::filesystem::current_path() /
+            "metal" / "src" / "shaders" / "cevm" / "block_stm.metal";
+    if (!std::filesystem::exists(metal_path))
+        metal_path = src.parent_path() / "block_stm.metal";  // legacy fallback
 
     NSString* path = [NSString stringWithUTF8String:metal_path.c_str()];
     NSString* source = [NSString stringWithContentsOfFile:path

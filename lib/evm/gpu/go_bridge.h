@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define EVM_GPU_ABI_VERSION 6
+#define EVM_GPU_ABI_VERSION 7
 
 // Backend constants — must match evm::gpu::Backend.
 #define EVM_GPU_BACKEND_CPU_SEQUENTIAL 0
@@ -60,10 +60,26 @@ typedef struct {
     uint8_t  has_to;
 } CGpuTx;
 
+// Cross-chain reference tag values. Encodes the receiving chain when
+// a tx's `to` is one of the registered cross-chain precompile addresses
+// (see go_bridge.cpp / gpu_dispatch.cpp precompile_dst_tag). Stays in
+// sync with the multichain ChainTag enum on the consumer side.
+#define EVM_GPU_CROSSREF_TAG_DEX 1
+#define EVM_GPU_CROSSREF_TAG_FHE 2
+
 // CGpuBlockResultV2 — the canonical result wire shape. The smaller V1
 // shape (CGpuBlockResult) was removed when gpu_execute_block / _v2 / _v3
 // were deleted; the Go-side ExecuteBlockV1 shim downcasts from this V2
 // shape into its narrower test-compat struct.
+//
+// ABI v7 appends the `crossref_*` arrays. They are populated by
+// gpu_execute_block_v4 (and freed by gpu_free_result_v2) when at least
+// one tx in the block targets a cross-chain precompile address; the
+// dispatcher detects 0x9010/0x9012/0x9020 → DEX (tag=1) and
+// 0x9300..0x93FF → FHE (tag=2). `num_crossrefs == 0` means no cross-chain
+// calls in this block; the pointer fields are NULL in that case.
+// Appended fields only — older callers that read the V2 struct by the
+// pre-v7 layout still see correct values up through `ok`.
 typedef struct {
     uint8_t   state_root[32];   // post-execution state root (Keccak-256)
     uint64_t* gas_used;          // per-tx, length=num_txs
@@ -75,6 +91,11 @@ typedef struct {
     uint32_t  re_executions;
     uint32_t  abi_version;
     int       ok;
+    // ABI v7 — cross-chain reference tuples emitted by the kernel.
+    uint8_t*  crossref_dst_tags;      // num_crossrefs bytes (chain tags)
+    uint8_t*  crossref_payload_hash;  // num_crossrefs * 32 bytes (keccak256 of tx.data)
+    uint32_t* crossref_src_tx;        // num_crossrefs (tx index that emitted)
+    uint32_t  num_crossrefs;
 } CGpuBlockResultV2;
 
 // Block-level context shared by every tx in a block. Field layout matches
