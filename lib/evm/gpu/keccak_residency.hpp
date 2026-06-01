@@ -112,7 +112,7 @@ public:
                     && e.input_len == input.size()
                     && std::memcmp(e.out, digest.bytes, 32) == 0)
                 {
-                    ++hits_;
+                    ++hits_per_kind_[static_cast<std::size_t>(kind)];
                     return;
                 }
                 if (e.valid == 0u && empty_probe < 0) empty_probe = probe;
@@ -128,14 +128,14 @@ public:
             e.input_len = static_cast<uint32_t>(input.size());
             e.kind = static_cast<uint16_t>(kind);
             e.valid = 1u;
-            ++misses_;
+            ++misses_per_kind_[static_cast<std::size_t>(kind)];
             return;
         }
 
         // Default path: compute directly, no cache touch.
         auto digest = ethash::keccak256(input.data(), input.size());
         std::memcpy(out.data(), digest.bytes, 32);
-        ++uncached_;
+        ++uncached_per_kind_[static_cast<std::size_t>(kind)];
     }
 
     /// Convenience wrapper that returns the digest as `std::array`.
@@ -201,7 +201,7 @@ public:
                     // First-occurrence's output already populated — copy.
                     std::memcpy(j.output.data(),
                                 jobs[e.job_index].output.data(), 32);
-                    ++hits_;
+                    ++hits_per_kind_[static_cast<std::size_t>(j.kind)];
                     in_batch_hit = true;
                 }
             }
@@ -221,20 +221,62 @@ public:
 
     // -- Telemetry ------------------------------------------------------------
 
-    /// Cache hits this round. Each hit is one keccak we did not compute.
-    uint64_t hits() const noexcept { return hits_; }
-    /// Cache misses this round. Counts both first-time inputs and collisions.
-    uint64_t misses() const noexcept { return misses_; }
-    /// Calls that bypassed the cache (kind != MappingSlot).
-    uint64_t uncached() const noexcept { return uncached_; }
+    /// Aggregate cache hits this round across every `JobKind`. Each hit is one
+    /// keccak we did not compute (round-cache hit or in-batch dedup hit).
+    uint64_t hits() const noexcept {
+        uint64_t s = 0u;
+        for (auto v : hits_per_kind_) s += v;
+        return s;
+    }
+    /// Aggregate cache misses this round. Counts both first-time inputs and
+    /// collisions on the only kind that actually probes the cache today
+    /// (`MappingSlot`).
+    uint64_t misses() const noexcept {
+        uint64_t s = 0u;
+        for (auto v : misses_per_kind_) s += v;
+        return s;
+    }
+    /// Aggregate calls that bypassed the cache (kind != MappingSlot).
+    uint64_t uncached() const noexcept {
+        uint64_t s = 0u;
+        for (auto v : uncached_per_kind_) s += v;
+        return s;
+    }
+
+    /// Per-kind cache hits. Today only `MappingSlot` contributes via the
+    /// round cache; `run_batch` also credits in-batch dedup hits to the
+    /// job's own kind. All other kinds report 0 unless they later opt
+    /// into caching.
+    uint64_t hits(JobKind k) const noexcept {
+        return hits_per_kind_[static_cast<std::size_t>(k)];
+    }
+    /// Per-kind cache misses. `MappingSlot` is the only kind that probes
+    /// the round cache today, so other kinds report 0.
+    uint64_t misses(JobKind k) const noexcept {
+        return misses_per_kind_[static_cast<std::size_t>(k)];
+    }
+    /// Per-kind uncached calls. Counts every `hash(k, ...)` for kinds that
+    /// bypass the cache (today: every kind except `MappingSlot`).
+    uint64_t uncached(JobKind k) const noexcept {
+        return uncached_per_kind_[static_cast<std::size_t>(k)];
+    }
+    /// Total operations this round attributable to `k` (hits + misses +
+    /// uncached). Equals the number of `hash(k, ...)` calls including any
+    /// round-cache hits.
+    uint64_t total(JobKind k) const noexcept {
+        const auto i = static_cast<std::size_t>(k);
+        return hits_per_kind_[i] + misses_per_kind_[i] + uncached_per_kind_[i];
+    }
 
     /// Hit rate over decisions where the cache could plausibly fire (i.e.
     /// MappingSlot calls only). Returns 0.0 when the round saw no MappingSlot
     /// calls.
     double hit_rate() const noexcept {
-        const uint64_t denom = hits_ + misses_;
+        const uint64_t h = hits();
+        const uint64_t m = misses();
+        const uint64_t denom = h + m;
         return denom == 0u ? 0.0
-                           : static_cast<double>(hits_) /
+                           : static_cast<double>(h) /
                              static_cast<double>(denom);
     }
 
@@ -250,7 +292,9 @@ private:
 
     void reset_() noexcept {
         std::memset(slots_, 0, sizeof(slots_));
-        hits_ = misses_ = uncached_ = 0u;
+        std::memset(hits_per_kind_, 0, sizeof(hits_per_kind_));
+        std::memset(misses_per_kind_, 0, sizeof(misses_per_kind_));
+        std::memset(uncached_per_kind_, 0, sizeof(uncached_per_kind_));
     }
 
     static uint64_t key_hash_(JobKind kind,
@@ -271,10 +315,15 @@ private:
         return h;
     }
 
+    // Per-kind telemetry buckets. `JobKind` has 9 ordinals today (0..8);
+    // sized to 16 so adding a new enum value does not require touching this
+    // header. If the enum ever grows past 16, bump `kKindBuckets`.
+    static constexpr std::size_t kKindBuckets = 16u;
+
     Entry slots_[kSlots]{};
-    uint64_t hits_ = 0u;
-    uint64_t misses_ = 0u;
-    uint64_t uncached_ = 0u;
+    uint64_t hits_per_kind_[kKindBuckets] = {};
+    uint64_t misses_per_kind_[kKindBuckets] = {};
+    uint64_t uncached_per_kind_[kKindBuckets] = {};
 };
 
 }  // namespace evm::gpu::keccak_residency

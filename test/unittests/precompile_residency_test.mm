@@ -453,7 +453,133 @@ void test_keccak_in_batch_dedup() {
 }
 
 // -----------------------------------------------------------------------------
-// Test 5 — PrecompileArtifact roots flow. The transcript_root commits to
+// Test 5 — Keccak residency per-kind counters. Hashes a controlled mix of
+// MappingSlot, CodeHash, and StateLeaf inputs, then verifies that:
+//   (a) per-kind getters report exactly the calls credited to that kind,
+//   (b) aggregate getters equal the sum across kinds (backwards-compat),
+//   (c) total(k) = hits(k) + misses(k) + uncached(k),
+//   (d) cached and uncached kinds route to the right bucket.
+// -----------------------------------------------------------------------------
+void test_keccak_residency_per_kind_counters() {
+    g_section_failed = 0;
+    KeccakResidencySession sess;
+    sess.begin_round(/*round=*/202);
+
+    constexpr size_t kMappingUnique = 40u;
+    constexpr size_t kMappingRepeats = 60u;  // total mapping calls = 100
+    constexpr size_t kCodeHashCalls = 25u;   // uncached
+    constexpr size_t kStateLeafCalls = 15u;  // uncached
+
+    std::mt19937 rng(0xBEEFCAFEu);
+    auto rand_bytes = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (auto& b : v) b = static_cast<uint8_t>(rng());
+        return v;
+    };
+
+    // MappingSlot calls: kMappingUnique distinct + kMappingRepeats of the
+    // first slot key (so all repeats hit the round cache).
+    std::vector<std::vector<uint8_t>> mapping_keys(kMappingUnique);
+    for (auto& k : mapping_keys) k = rand_bytes(32u);
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0; i < kMappingUnique; ++i) {
+        sess.hash(JobKind::MappingSlot,
+                  std::span<const uint8_t>(mapping_keys[i].data(), 32),
+                  std::span<uint8_t>(out.data(), 32));
+    }
+    for (size_t i = 0; i < kMappingRepeats; ++i) {
+        sess.hash(JobKind::MappingSlot,
+                  std::span<const uint8_t>(mapping_keys[0].data(), 32),
+                  std::span<uint8_t>(out.data(), 32));
+    }
+
+    // CodeHash and StateLeaf calls — both uncached today.
+    for (size_t i = 0; i < kCodeHashCalls; ++i) {
+        auto in = rand_bytes(96u);
+        sess.hash(JobKind::CodeHash,
+                  std::span<const uint8_t>(in.data(), in.size()),
+                  std::span<uint8_t>(out.data(), 32));
+    }
+    for (size_t i = 0; i < kStateLeafCalls; ++i) {
+        auto in = rand_bytes(64u);
+        sess.hash(JobKind::StateLeaf,
+                  std::span<const uint8_t>(in.data(), in.size()),
+                  std::span<uint8_t>(out.data(), 32));
+    }
+
+    // (a) Per-kind getters: MappingSlot probes the cache; the first
+    // kMappingUnique calls are misses, the kMappingRepeats are hits.
+    EXPECT("perkind.mapping_misses_eq_unique",
+           sess.misses(JobKind::MappingSlot) == kMappingUnique);
+    EXPECT("perkind.mapping_hits_eq_repeats",
+           sess.hits(JobKind::MappingSlot) == kMappingRepeats);
+    EXPECT("perkind.mapping_uncached_is_zero",
+           sess.uncached(JobKind::MappingSlot) == 0u);
+
+    // CodeHash and StateLeaf bypass the cache today.
+    EXPECT("perkind.codehash_uncached_eq_calls",
+           sess.uncached(JobKind::CodeHash) == kCodeHashCalls);
+    EXPECT("perkind.codehash_hits_zero",
+           sess.hits(JobKind::CodeHash) == 0u);
+    EXPECT("perkind.stateleaf_uncached_eq_calls",
+           sess.uncached(JobKind::StateLeaf) == kStateLeafCalls);
+
+    // Kinds that the test never issued must still report 0.
+    EXPECT("perkind.txhash_total_zero",
+           sess.total(JobKind::TxHash) == 0u);
+    EXPECT("perkind.auditroot_total_zero",
+           sess.total(JobKind::AuditRoot) == 0u);
+
+    // (b) Aggregate getters equal per-kind sums.
+    const uint64_t total_hits =
+        sess.hits(JobKind::MappingSlot) + sess.hits(JobKind::CodeHash) +
+        sess.hits(JobKind::StateLeaf);
+    const uint64_t total_misses =
+        sess.misses(JobKind::MappingSlot) + sess.misses(JobKind::CodeHash) +
+        sess.misses(JobKind::StateLeaf);
+    const uint64_t total_uncached =
+        sess.uncached(JobKind::MappingSlot) + sess.uncached(JobKind::CodeHash) +
+        sess.uncached(JobKind::StateLeaf);
+    EXPECT("perkind.aggregate_hits", sess.hits() == total_hits);
+    EXPECT("perkind.aggregate_misses", sess.misses() == total_misses);
+    EXPECT("perkind.aggregate_uncached", sess.uncached() == total_uncached);
+
+    // (c) total(k) decomposition.
+    EXPECT("perkind.total_mapping_decomp",
+           sess.total(JobKind::MappingSlot)
+               == sess.hits(JobKind::MappingSlot)
+                  + sess.misses(JobKind::MappingSlot)
+                  + sess.uncached(JobKind::MappingSlot));
+    EXPECT("perkind.total_mapping_eq_calls",
+           sess.total(JobKind::MappingSlot)
+               == kMappingUnique + kMappingRepeats);
+    EXPECT("perkind.total_codehash_eq_calls",
+           sess.total(JobKind::CodeHash) == kCodeHashCalls);
+
+    std::printf("  per-kind: mapping(h=%llu m=%llu u=%llu) "
+                "code(u=%llu) state(u=%llu)\n",
+                static_cast<unsigned long long>(sess.hits(JobKind::MappingSlot)),
+                static_cast<unsigned long long>(sess.misses(JobKind::MappingSlot)),
+                static_cast<unsigned long long>(sess.uncached(JobKind::MappingSlot)),
+                static_cast<unsigned long long>(sess.uncached(JobKind::CodeHash)),
+                static_cast<unsigned long long>(sess.uncached(JobKind::StateLeaf)));
+
+    // (d) begin_round clears all per-kind buckets.
+    sess.begin_round(/*round=*/203);
+    EXPECT("perkind.reset_clears_mapping",
+           sess.total(JobKind::MappingSlot) == 0u);
+    EXPECT("perkind.reset_clears_codehash",
+           sess.total(JobKind::CodeHash) == 0u);
+    EXPECT("perkind.reset_aggregate_hits", sess.hits() == 0u);
+    EXPECT("perkind.reset_aggregate_misses", sess.misses() == 0u);
+    EXPECT("perkind.reset_aggregate_uncached", sess.uncached() == 0u);
+
+    sess.end_round();
+    if (g_section_failed == 0) PASS("keccak_residency_per_kind_counters");
+}
+
+// -----------------------------------------------------------------------------
+// Test 6 — PrecompileArtifact roots flow. The transcript_root commits to
 // (input || output || gas || status) per call. A change to any of those
 // fields must change the root. We verify by re-running with one byte
 // flipped in one input and asserting the transcript_root differs.
@@ -505,6 +631,7 @@ int main(int /*argc*/, char** /*argv*/) {
         test_bls_partial_gpu_batch();
         test_keccak_residency_dedup();
         test_keccak_in_batch_dedup();
+        test_keccak_residency_per_kind_counters();
         test_artifact_root_flow();
         std::printf("[precompile-residency-test] passed=%d failed=%d\n",
                     g_passed, g_failed);
